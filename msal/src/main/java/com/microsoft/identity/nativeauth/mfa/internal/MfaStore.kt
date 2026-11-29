@@ -32,6 +32,8 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
         } else {
             val plain = crypto.decrypt(encrypted)
             try {
+                // Common passes unrecognized (unencrypted) records through for legacy stores.
+                requireMfa(!plain.contentEquals(encrypted), MfaErrorCode.STORAGE_FAILURE)
                 val json = JsonParser.parseString(String(plain, Charsets.UTF_8))
                 validateShape(json)
                 gson.fromJson(json, MfaStoredState::class.java).also { it.validate() }

@@ -145,7 +145,7 @@ internal class MfaEngine(
             return emptyList()
         }
         val candidates = mutex.withLock {
-            load().accounts.filter { URI(it.endpoint).host == endpoint.host }
+            load().accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
         }
         requireMfa(candidates.isNotEmpty(), MfaErrorCode.UNKNOWN_ACCOUNT)
         if (candidates.size == 1) return listOf(fetch(guid, endpoint, candidates.single(), "").publicValue)
@@ -166,7 +166,7 @@ internal class MfaEngine(
             load()
             val p = pending ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
             requireMfa(!p.attempted, MfaErrorCode.OUTCOME_UNKNOWN)
-            requireMfa(endpoint.host == p.endpoint.host, MfaErrorCode.UNTRUSTED_ENDPOINT)
+            requireMfa(endpoint.host.equals(p.endpoint.host, ignoreCase = true), MfaErrorCode.UNTRUSTED_ENDPOINT)
             val scenario = if (p.account == null) "QrRegistration" else "DeviceTokenChangeV2"
             requireMfa((payload["validationScenario"] ?: scenario) == scenario,
                 MfaErrorCode.INVALID_NOTIFICATION)
@@ -357,7 +357,7 @@ internal class MfaEngine(
             client.context(value.guid, session.account.token, needsDos = false),
             MfaXml("oathCounter", MfaProof.counter().toString()), MfaXml("completedInteractively", "yes")
         ) + if (action is MfaAction.Approve) listOf(
-            MfaXml("pin", attributes = mapOf("stored" to "no")), MfaXml("authenticate", "yes"),
+            MfaXml("pin", attributes = mapOf("stored" to "no")), MfaXml("authenticate", "no"),
             MfaXml("selectedEntropyNumber", action.number.orEmpty())
         ) else listOf(
             MfaXml("authenticationResult", "2"),

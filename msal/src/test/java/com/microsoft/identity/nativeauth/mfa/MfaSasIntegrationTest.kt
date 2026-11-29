@@ -504,16 +504,49 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `push host matching ignores DNS case for both enrollment and authentication`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager()
+        manager.updatePushRegistration(TOKEN)
+        val enrollment = async { manager.registerAuthMethod(registration()) }
+        fixture.await("ActivateNew")
+        manager.handlePushNotification(validation() + ("url" to HOST.uppercase()))
+        assertEquals(enrollment.await().registrationId, manager.handlePushNotification(auth()).single().registrationId)
+    }
+
+    @Test
+    fun `a successful operation cannot override a missing or nonzero envelope error code`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val client = MfaServiceClient(fixture, PACKAGE, "1", "16", "Synthetic")
+        val endpoint = URI("https://$HOST/pad")
+        for (code in listOf(null, "10")) {
+            fixture.intercept = { op, _ ->
+                fixture.soap(op, listOf(MfaXml("ConfirmActivationResult", "true"),
+                    MfaXml("phoneAppDetailId", account().id)), errorCode = code)
+            }
+            assertTrue(runCatching { client.activation("ConfirmActivation", endpoint, emptyList()) }
+                .exceptionOrNull() is MfaProtocolException)
+            val errorId = code?.let { "<error-id>$it</error-id>" }.orEmpty()
+            val body = """<pfpMessage version="1.6"><response><status disposition="success">$errorId</status>
+                <phoneAppPinValidationResponse><validationResult>6</validationResult></phoneAppPinValidationResponse>
+                </response></pfpMessage>"""
+            fixture.intercept = { _, _ -> MfaWireResponse(200, body.toByteArray()) }
+            assertTrue(runCatching { client.phoneApp("PhoneAppPinValidation", endpoint, emptyList()) }
+                .exceptionOrNull() is MfaProtocolException)
+        }
+    }
+
+    @Test
     fun `wire parsing rejects transport-only success malformed duplicate and hostile XML`() = runBlocking {
         val fixture = MfaTestFixture()
         val client = MfaServiceClient(fixture, PACKAGE, "1", "16", "Synthetic")
         val invalid = listOf(
-            "<pfpMessage><response><status disposition=\"success\"/></response></pfpMessage>",
+            "<pfpMessage><response><status disposition=\"success\"><error-id>0</error-id></status></response></pfpMessage>",
             "<pfpMessage><response><status disposition=\"success\"/><status disposition=\"failure\"/></response></pfpMessage>",
             "<pfpMessage><response><status xmlns=\"urn:unexpected\" disposition=\"success\"/>" +
                 "<phoneAppCheckForAuthenticationResponse/></response></pfpMessage>",
             "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///sensitive'>]><a>&x;</a>",
-            "<pfpMessage><response><status disposition=\"success\"/><phoneAppCheckForAuthenticationResponse>" +
+            "<pfpMessage><response><status disposition=\"success\"><error-id>0</error-id></status><phoneAppCheckForAuthenticationResponse>" +
                 "<checkForAuthenticationResult>1</checkForAuthenticationResult>" +
                 "<eeidContractValidation workflowExecuted=\"false\"/>" +
                 "</phoneAppCheckForAuthenticationResponse></response></pfpMessage>"

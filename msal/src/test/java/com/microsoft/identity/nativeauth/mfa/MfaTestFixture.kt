@@ -105,7 +105,7 @@ internal class MfaTestFixture : MfaTransport {
             }
             "PhoneAppPinValidation" -> {
                 assertEquals("no", fields.child("pin").attributes["stored"])
-                assertEquals("yes", fields.value("authenticate"))
+                assertEquals("no", fields.value("authenticate"))
                 assertEquals("42", fields.value("selectedEntropyNumber"))
                 listOf(MfaXml("validationResult", decisionCode))
             }
@@ -137,18 +137,22 @@ internal class MfaTestFixture : MfaTransport {
         })
     }
 
-    fun phone(operation: String, fields: List<MfaXml>, disposition: String = "success") =
-        wire(MfaXml("pfpMessage", children = listOf(MfaXml("response", children = listOf(
-            MfaXml("status", attributes = mapOf("disposition" to disposition)),
-            MfaXml(operation.replaceFirstChar { it.lowercaseChar() }.removeSuffix("Request") + "Response",
-                children = responseFields(operation, fields))
-        )))))
+    fun phone(operation: String, fields: List<MfaXml>, disposition: String = "success"): MfaWireResponse {
+        val status = MfaXml("status", attributes = mapOf("disposition" to disposition),
+            children = listOf(MfaXml("error-id", "0")))
+        val result = MfaXml(operation.replaceFirstChar { it.lowercaseChar() }.removeSuffix("Request") + "Response",
+            children = responseFields(operation, fields))
+        return wire(MfaXml("pfpMessage", attributes = mapOf("version" to "1.6"),
+            children = listOf(MfaXml("response", children = listOf(status, result)))))
+    }
 
-    fun soap(operation: String, fields: List<MfaXml>) =
-        wire(MfaXml("soap:Envelope", attributes = mapOf("xmlns:soap" to MfaServiceClient.SOAP),
-            children = listOf(MfaXml("soap:Body", children = listOf(
-                MfaXml(operation + "Response", attributes = mapOf("xmlns" to MfaServiceClient.NAMESPACE),
-                    children = fields))))))
+    fun soap(operation: String, fields: List<MfaXml>, errorCode: String? = "0"): MfaWireResponse {
+        val error = errorCode?.let { MfaXml("error", children = listOf(MfaXml("Code", it))) }
+        val result = MfaXml(operation + "Response", attributes = mapOf("xmlns" to MfaServiceClient.NAMESPACE),
+            children = fields + listOfNotNull(error))
+        return wire(MfaXml("soap:Envelope", attributes = mapOf("xmlns:soap" to MfaServiceClient.SOAP),
+            children = listOf(MfaXml("soap:Body", children = listOf(result)))))
+    }
 
     fun wire(xml: MfaXml) = MfaWireResponse(200, xml.encoded().toByteArray())
 

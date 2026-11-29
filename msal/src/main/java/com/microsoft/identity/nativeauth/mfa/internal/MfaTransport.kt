@@ -112,12 +112,10 @@ internal class MfaServiceClient(
         requireMfa(result.namespace == NAMESPACE)
         val outcome = result.value(operation + "Result").trim().lowercase()
         requireMfa(outcome in setOf("true", "false", "1", "0"))
-        if (outcome == "false" || outcome == "0") {
-            val error = result.children.filter { it.name == "error" }
-            requireMfa(error.size <= 1)
-            val numeric = error.singleOrNull()?.optional("Code")?.trim()
-            throw MfaSdkException(MfaErrorCode.SERVICE_REJECTED,
-                numeric?.takeIf { it.matches(Regex("[0-9]{1,10}")) } ?: "Rejected")
+        val code = result.child("error").value("Code").trim()
+        requireMfa(code.matches(Regex("[0-9]{1,10}")))
+        if (outcome == "false" || outcome == "0" || code != "0") {
+            throw MfaSdkException(MfaErrorCode.SERVICE_REJECTED, code)
         }
         return result
     }
@@ -143,8 +141,11 @@ internal class MfaServiceClient(
         val result = send(operation, endpoint, body, headers + ("x-ms-mac-action" to operation))
         requireMfa(result.name == "pfpMessage" && result.namespace.isEmpty())
         val response = result.child("response")
-        if (response.child("status").attributes["disposition"] != "success") {
-            throw MfaSdkException(MfaErrorCode.SERVICE_REJECTED, "Rejected")
+        val status = response.child("status")
+        val code = status.value("error-id").trim()
+        requireMfa(code.matches(Regex("[0-9]{1,10}")))
+        if (status.attributes["disposition"] != "success" || code != "0") {
+            throw MfaSdkException(MfaErrorCode.SERVICE_REJECTED, code)
         }
         return response.child(tag.removeSuffix("Request") + "Response")
     }
