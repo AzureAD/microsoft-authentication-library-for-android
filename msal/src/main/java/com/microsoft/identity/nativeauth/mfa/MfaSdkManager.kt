@@ -3,13 +3,18 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
+import android.app.ActivityManager
+import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.Process
 import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
+import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
 import com.microsoft.identity.nativeauth.mfa.internal.OkHttpMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
+import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
 /**
  * Registers MFA accounts and responds to sign-in requests using the hosting app's push delivery.
@@ -22,7 +27,10 @@ import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
  *
  * SDK-originated errors use the same five classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
- * Retain one manager for enrollment, push callbacks and session operations.
+ * Run all MFA operations in the application's manifest-declared default process. If a push
+ * service runs in another process, forward the notification or token to the default process
+ * instead of calling this SDK there. A non-owner or unidentified process gets a general
+ * [MfaSdkException] before MFA storage or the network is accessed.
  */
 class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
     private val engine by lazy(engineProvider)
@@ -163,7 +171,8 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
 
         /**
          * Returns the process-wide manager for the hosting application. Only the application context
-         * is retained; storage and service clients initialize lazily on the first operation.
+         * is retained; the first operation checks process ownership before initializing storage
+         * or service clients.
          * @param context Hosting Android context.
          */
         @JvmStatic
@@ -172,6 +181,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
             return synchronized(instances) {
                 instances.getOrPut(app.packageName) {
                     MfaSdkManager {
+                        requireDefaultAppProcess(app)
                         @Suppress("DEPRECATION")
                         val info = app.packageManager.getPackageInfo(app.packageName, 0)
                         @Suppress("DEPRECATION")
@@ -182,6 +192,18 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                     }
                 }
             }
+        }
+
+        private fun requireDefaultAppProcess(app: Context) {
+            val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Application.getProcessName()
+            } else {
+                val pid = Process.myPid()
+                app.getSystemService(ActivityManager::class.java)?.runningAppProcesses
+                    ?.firstOrNull { it.pid == pid }?.processName
+            }
+            requireMfa(!current.isNullOrBlank() && current == app.applicationInfo.processName,
+                MfaErrorCode.DEFAULT_APP_PROCESS_REQUIRED)
         }
 
         @JvmSynthetic
