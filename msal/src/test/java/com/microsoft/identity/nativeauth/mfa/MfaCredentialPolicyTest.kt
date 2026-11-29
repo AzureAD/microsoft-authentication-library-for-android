@@ -70,4 +70,30 @@ class MfaCredentialPolicyTest {
             encode(bytes(0x0a, 0)), policy(0x10, 1, 0x28, 1))
         unknown.forEach { assertEquals(setOf(UNKNOWN_POLICY), reasons(it)) }
     }
+
+    @Test fun acceptsMultiByteLengthsUtf8AndSignedTimestampSeconds() {
+        val text = "\u00e9".repeat(64).toByteArray(Charsets.UTF_8)
+        // Timestamp.seconds = -1 is a legal ten-byte varint.
+        val timestamp = bytes(0x12, 11, 0x08) + ByteArray(9) { 0xff.toByte() } + bytes(1)
+        val metadata = bytes(0x0a, 0x80, 1) + text + timestamp
+        val encoded = encode(bytes(0x0a, 0x90, 1) + metadata + bytes(0x12, 2, 0x10, 1))
+        assertTrue(reasons(encoded).isEmpty())
+    }
+
+    @Test fun invalidWireValuesCannotTurnIntoSupportedRequirements() {
+        val supported = bytes(0x12, 2, 0x10, 1)
+        val malformed = listOf(
+            // These would look like a supported tag, length, or timestamp if narrowed to Int.
+            bytes(0x92, 0x80, 0x80, 0x80, 0x10, 2, 0x10, 1),
+            bytes(0x12, 0x82, 0x80, 0x80, 0x80, 0x10, 0x10, 1),
+            bytes(0x0a, 8, 0x12, 6, 0x10, 0x80, 0x80, 0x80, 0x80, 0x10) + supported,
+            // Reject 64-bit overflow and continuation beyond byte ten.
+            bytes(0x12, 11, 0x10, 0x81) + ByteArray(8) { 0x80.toByte() } + bytes(2),
+            bytes(0x12, 12, 0x10) + ByteArray(10) { 0x80.toByte() } + bytes(0),
+            // The string must fit inside metadata, not borrow bytes from the next root field.
+            bytes(0x0a, 2, 0x0a, 1) + supported,
+            bytes(0x0a, 3, 0x0a, 1, 0xff) + supported
+        )
+        malformed.forEach { assertEquals(setOf(MALFORMED_POLICY), reasons(encode(it))) }
+    }
 }

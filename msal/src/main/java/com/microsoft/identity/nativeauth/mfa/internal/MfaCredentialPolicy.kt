@@ -2,16 +2,15 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.nativeauth.mfa.internal
 
-import com.google.protobuf.CodedInputStream
 import com.microsoft.identity.nativeauth.mfa.internal.MfaApprovalBlockReason.*
-import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
 import okio.ByteString.Companion.decodeBase64
 
 /** Bounded, conservative reader: unknown requirements never authorize approval. */
 internal object MfaCredentialPolicy {
     private const val MAX_BYTES = 16 * 1024
     private class InvalidPolicy(val reason: MfaApprovalBlockReason) : Exception()
-    private enum class Section { ROOT, SIGN_IN, COMPANION_SIGN_IN, METADATA, TIMESTAMP, REPORTING, PLATFORM }
 
     fun blockedReasons(
         encoded: String?, numberMatching: Boolean
@@ -24,7 +23,7 @@ internal object MfaCredentialPolicy {
             valid(bytes.isNotEmpty() && bytes.size <= MAX_BYTES)
             val blocked = linkedSetOf<MfaApprovalBlockReason>()
             var hasSignInPolicy = false
-            readMessage(bytes, Section.ROOT) { field, wire, input ->
+            readMessage(ByteBuffer.wrap(bytes)) { field, wire, input ->
                 val nested = message(wire, input)
                 when (field) {
                     1 -> metadata(nested)
@@ -34,9 +33,8 @@ internal object MfaCredentialPolicy {
                     }
                     3 -> reporting(nested)
                     // Validate the companion data even when its requirements belong to another profile.
-                    4 -> signInPolicy(nested, numberMatching, blocked,
-                        Section.COMPANION_SIGN_IN)
-                    5 -> readMessage(nested, Section.PLATFORM) { key, type, source ->
+                    4 -> signInPolicy(nested, numberMatching, blocked)
+                    5 -> readMessage(nested) { key, type, source ->
                         valid(key == 1, UNKNOWN_POLICY)
                         if (scalar(type, source, 1) == 1) blocked.add(APPROVAL_PIN_REQUIRED)
                     }
@@ -49,19 +47,17 @@ internal object MfaCredentialPolicy {
             blocked
         } catch (error: InvalidPolicy) {
             setOf(error.reason)
-        } catch (_: IOException) {
-            // Only bounded in-memory protobuf parsing occurs here; never include its exception text.
+        } catch (_: CharacterCodingException) {
             setOf(MALFORMED_POLICY)
         }
     }
 
     private fun signInPolicy(
-        bytes: ByteArray, numberMatching: Boolean, blocked: MutableSet<MfaApprovalBlockReason>,
-        section: Section = Section.SIGN_IN
+        bytes: ByteBuffer, numberMatching: Boolean, blocked: MutableSet<MfaApprovalBlockReason>
     ) {
         // Proto defaults are device-based push and enabled, not ordinary MFA push.
         var mode = 0
-        readMessage(bytes, section) { field, wire, input ->
+        readMessage(bytes) { field, wire, input ->
             when (field) {
                 1 -> scalar(wire, input, 1) // Software TOTP setting does not govern this push decision.
                 2 -> mode = scalar(wire, input, 3)
@@ -86,17 +82,14 @@ internal object MfaCredentialPolicy {
         if (mode != 1 && mode != 2) blocked.add(UNSUPPORTED_MODE)
     }
 
-    private fun metadata(bytes: ByteArray) = readMessage(bytes, Section.METADATA) { field, wire, input ->
+    private fun metadata(bytes: ByteBuffer) = readMessage(bytes) { field, wire, input ->
         when (field) {
-            1 -> {
-                valid(wire == 2)
-                input.readStringRequireUtf8()
-            }
-            2 -> readMessage(message(wire, input), Section.TIMESTAMP) { key, type, source ->
+            1 -> Charsets.UTF_8.newDecoder().decode(message(wire, input))
+            2 -> readMessage(message(wire, input)) { key, type, source ->
                 valid(type == 0)
                 when (key) {
-                    1 -> source.readInt64()
-                    2 -> valid(source.readInt32() in 0..999_999_999)
+                    1 -> source.varint()
+                    2 -> valid(source.varint() in 0..999_999_999L)
                     else -> throw InvalidPolicy(UNKNOWN_POLICY)
                 }
             }
@@ -104,7 +97,7 @@ internal object MfaCredentialPolicy {
         }
     }
 
-    private fun reporting(bytes: ByteArray) = readMessage(bytes, Section.REPORTING) { field, wire, input ->
+    private fun reporting(bytes: ByteBuffer) = readMessage(bytes) { field, wire, input ->
         when (field) {
             1 -> scalar(wire, input, 2)
             2 -> scalar(wire, input, Int.MAX_VALUE)
@@ -113,28 +106,47 @@ internal object MfaCredentialPolicy {
     }
 
     private fun readMessage(
-        bytes: ByteArray, section: Section, consume: (Int, Int, CodedInputStream) -> Unit
+        input: ByteBuffer, consume: (Int, Int, ByteBuffer) -> Unit
     ) {
-        val input = CodedInputStream.newInstance(bytes)
         val seen = HashSet<Int>()
-        while (!input.isAtEnd) {
-            val tag = input.readTag()
-            val field = tag ushr 3
-            valid(field > 0 && seen.size < 64 && seen.add(field))
-            consume(field, tag and 7, input)
+        while (input.hasRemaining()) {
+            val tag = input.varint()
+            valid(tag in 8..0xffff_ffffL)
+            val field = tag.toInt() ushr 3
+            valid(seen.size < 64 && seen.add(field))
+            consume(field, tag.toInt() and 7, input)
         }
     }
 
-    private fun message(wire: Int, input: CodedInputStream): ByteArray {
+    private fun message(wire: Int, input: ByteBuffer): ByteBuffer {
         valid(wire == 2)
-        return input.readByteArray()
+        val length = input.varint()
+        valid(length in 0..input.remaining().toLong())
+        val child = input.slice()
+        child.limit(length.toInt())
+        input.position(input.position() + length.toInt())
+        return child
     }
 
-    private fun scalar(wire: Int, input: CodedInputStream, max: Int): Int {
+    private fun scalar(wire: Int, input: ByteBuffer, max: Int): Int {
         valid(wire == 0)
-        val value = input.readUInt64()
+        val value = input.varint()
         valid(value in 0..max.toLong(), UNKNOWN_POLICY)
         return value.toInt()
+    }
+
+    private fun ByteBuffer.varint(): Long {
+        var value = 0L
+        var shift = 0
+        while (hasRemaining()) {
+            val byte = get().toInt() and 0xff
+            // A 64-bit varint's tenth byte can hold only the last bit, never a continuation.
+            valid(shift != 63 || byte <= 1)
+            value = value or ((byte and 0x7f).toLong() shl shift)
+            if (byte < 0x80) return value
+            shift += 7
+        }
+        throw InvalidPolicy(MALFORMED_POLICY)
     }
 
     private fun valid(value: Boolean, reason: MfaApprovalBlockReason = MALFORMED_POLICY) {
