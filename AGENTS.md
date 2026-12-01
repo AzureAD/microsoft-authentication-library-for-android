@@ -45,6 +45,10 @@ on macOS/Linux use `./gradlew` with equivalent JDK, SDK, and feed configuration.
    or an untracked root `local.properties` containing `sdk.dir`. The upgrade retains
    targetSdk 36 and all existing minSdk values. Java/Kotlin bytecode remains at 1.8;
    the library retains dev's Kotlin language/API 1.9 compatibility pin.
+   MSAL's AAR metadata explicitly retains the released 8.7.0 `minCompileSdk=1`
+   contract; raising the SDK used to build the library must not implicitly raise
+   this consumer requirement. Verify the packaged
+   `META-INF/com/android/build/gradle/aar-metadata.properties`, not just the DSL.
 4. Obtain Packaging Read access to the NewAndroid feed configured in
    [settings](settings.gradle) and [the root build](build.gradle).
    Provision `ENV_VSTS_MVN_CRED_USERNAME` and `ENV_VSTS_MVN_CRED_ACCESSTOKEN`

@@ -145,6 +145,10 @@ android {
         multiDexEnabled true
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
+        aarMetadata {
+            // Preserve MSAL 8.7.0's published metadata instead of AGP 9's compileSdk default.
+            minCompileSdk = 1
+        }
         versionCode getAppVersionCode()
         versionName getAppVersionName()
         project.base.archivesName = "msal"
