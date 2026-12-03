@@ -23,12 +23,15 @@ internal class MfaTestFixture : MfaTransport {
     val requests: MutableList<MfaWireRequest> = Collections.synchronizedList(mutableListOf())
     val operations = Channel<String>(Channel.UNLIMITED)
     var intercept: suspend (String, MfaXml) -> MfaWireResponse? = { _, _ -> null }
-    var numberMatching = true
-    var credentialPolicy = ""
+    val entropyChallenges = mutableMapOf(
+        "firstEntropyChallenge" to "42", "secondEntropyChallenge" to "17", "thirdEntropyChallenge" to "86"
+    )
+    var credentialPolicy = "EgIoAg=="
     var activationAccount = account()
     var fetchedAccount = account()
     var decisionCode = "6"
     var completionAccountResult = "Success"
+    var responseVersion: String? = "1.6"
     var responseFields: (String, List<MfaXml>) -> List<MfaXml> = { _, fields -> fields }
 
     fun manager(store: MfaStore = MemoryMfaStore(), timeout: Long = 5_000): MfaSdkManager =
@@ -75,6 +78,7 @@ internal class MfaTestFixture : MfaTransport {
             })
         }
         val tag = operation.replaceFirstChar { it.lowercaseChar() }
+        assertEquals("0", xml.child("request").attributes["async"])
         assertEquals(if (tag.endsWith("Request")) tag else tag + "Request", fields.name)
         return phone(operation, when (operation) {
             "PhoneAppValidateDeviceToken" -> {
@@ -96,8 +100,8 @@ internal class MfaTestFixture : MfaTransport {
                 listOf(
                     MfaXml("guid", GUID), MfaXml("phoneAppDetailId", fetchedAccount.id),
                     MfaXml("tenantId", fetchedAccount.tenantId), MfaXml("azureObjectId", fetchedAccount.objectId),
-                    MfaXml("firstEntropyChallenge", if (numberMatching) "42" else ""),
-                    MfaXml("phoneAppInfo", attributes = mapOf("mode" to "standard")),
+                    MfaXml("phoneAppInfo", attributes = mapOf("mode" to "standard"),
+                        children = entropyChallenges.map { (name, value) -> MfaXml(name, value) }),
                     MfaXml("returnLocationData", "no"), MfaXml("isSilent", "no"),
                     MfaXml("isAppLockRequired", "no"), MfaXml("pinChangeRequired", "no"),
                     MfaXml("userCredentialPolicy", credentialPolicy)
@@ -142,7 +146,7 @@ internal class MfaTestFixture : MfaTransport {
             children = listOf(MfaXml("error-id", "0")))
         val result = MfaXml(operation.replaceFirstChar { it.lowercaseChar() }.removeSuffix("Request") + "Response",
             children = responseFields(operation, fields))
-        return wire(MfaXml("pfpMessage", attributes = mapOf("version" to "1.6"),
+        return wire(MfaXml("pfpMessage", attributes = responseVersion?.let { mapOf("version" to it) }.orEmpty(),
             children = listOf(MfaXml("response", children = listOf(status, result)))))
     }
 

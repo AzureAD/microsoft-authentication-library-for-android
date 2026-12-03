@@ -299,7 +299,6 @@ internal class MfaEngine(
         requireMfa(required("tenantId").equals(expected.tenantId, true) &&
             required("azureObjectId").equals(expected.objectId, true) &&
             required("phoneAppDetailId") == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
-        val number = !optional("firstEntropyChallenge").isNullOrEmpty()
         requireMfa(info.attributes["mode"] == "standard", MfaErrorCode.UNSUPPORTED_POLICY)
         for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")) {
             requireMfa(optional(flag)?.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
@@ -307,10 +306,12 @@ internal class MfaEngine(
         }
         requireMfa(field("adminPolicies")?.let { it.text.isEmpty() && it.children.isEmpty() } != false,
             MfaErrorCode.UNSUPPORTED_POLICY)
+        // A partial number-matching challenge is an incomplete response, not ordinary approval.
+        val number = listOf("firstEntropyChallenge", "secondEntropyChallenge", "thirdEntropyChallenge")
+            .all { !optional(it).isNullOrBlank() }
+        requireMfa(number, MfaErrorCode.INVALID_RESPONSE)
         requireMfa(MfaCredentialPolicy.blockedReasons(optional("userCredentialPolicy"), number).isEmpty(),
             MfaErrorCode.UNSUPPORTED_POLICY)
-        // No authoritative ordinary-approval capability exists in the supported wire contract.
-        requireMfa(number, MfaErrorCode.UNSUPPORTED_POLICY)
         return mutex.withLock {
             val state = load()
             requireMfa(id !in state.submitted, MfaErrorCode.INVALID_SESSION)

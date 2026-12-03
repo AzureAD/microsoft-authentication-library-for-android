@@ -292,16 +292,33 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `decision acknowledgments use the pending account and do not require envelope version 1_6`() = runBlocking {
+        for ((action, version) in listOf(MfaAction.Approve("42") to null, MfaAction.Deny to "1.7")) {
+            val fixture = MfaTestFixture()
+            val manager = fixture.manager(registeredStore())
+            val session = manager.handlePushNotification(auth()).single()
+            fixture.responseVersion = version
+            fixture.responseFields = { op, fields ->
+                if (op == "PhoneAppPinValidation" || op == "PhoneAppAuthenticationResult") fields +
+                    listOf("tenantId", "azureObjectId", "username", "phoneAppAccountName").map { MfaXml(it, "other") }
+                else fields
+            }
+            val expected = if (action is MfaAction.Approve) MfaDecision.APPROVED else MfaDecision.DENIED
+            assertEquals(expected, manager.respond(session, action))
+        }
+    }
+
+    @Test
     fun `mismatched account unsupported and ordinary policies fail retrieval`() = runBlocking {
         val fixture = MfaTestFixture()
         val manager = fixture.manager(registeredStore())
         fixture.fetchedAccount = account().copy(objectId = "other-object")
         assertTrue(error { manager.handlePushNotification(auth()) }.isGeneralError())
         fixture.fetchedAccount = account()
-        fixture.numberMatching = false
-        assertTrue(error { manager.handlePushNotification(auth()) }.isGeneralError())
-        fixture.numberMatching = true
         fixture.credentialPolicy = "malformed"
+        assertTrue(error { manager.handlePushNotification(auth()) }.isGeneralError())
+        fixture.credentialPolicy = ""
+        fixture.entropyChallenges.clear()
         assertTrue(error { manager.handlePushNotification(auth()) }.isGeneralError())
         assertFalse(operations(fixture).any { it in setOf("PhoneAppPinValidation", "PhoneAppAuthenticationResult") })
     }
@@ -312,10 +329,27 @@ class MfaSasIntegrationTest {
         val store = registeredStore()
         val manager = fixture.manager(store)
         val session = manager.handlePushNotification(auth()).single()
-        fixture.numberMatching = false
+        fixture.entropyChallenges.clear()
         assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isGeneralError())
         assertTrue(store.state.submitted.isEmpty())
         assertFalse(operations(fixture).contains("PhoneAppPinValidation"))
+    }
+
+    @Test
+    fun `incomplete entropy challenges fail retrieval and refresh without consuming the session`() = runBlocking {
+        for (field in listOf("firstEntropyChallenge", "secondEntropyChallenge", "thirdEntropyChallenge")) {
+            for (value in listOf(null, "   ")) {
+                val fixture = MfaTestFixture()
+                val store = registeredStore()
+                val manager = fixture.manager(store)
+                val session = manager.handlePushNotification(auth()).single()
+                if (value == null) fixture.entropyChallenges.remove(field) else fixture.entropyChallenges[field] = value
+                assertEquals("INVALID_RESPONSE", error { fixture.manager(store).pullPendingNotifications() }.errorMessage)
+                assertEquals("INVALID_RESPONSE", error { manager.respond(session, MfaAction.Approve("42")) }.errorMessage)
+                assertTrue(store.state.submitted.isEmpty())
+                assertFalse(operations(fixture).contains("PhoneAppPinValidation"))
+            }
+        }
     }
 
     @Test

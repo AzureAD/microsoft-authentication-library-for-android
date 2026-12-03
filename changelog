@@ -4,6 +4,7 @@ vNext
 ----------
 - [PATCH] Require MFA SDK operations, including push handling, to run in the application's default process.
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps.
+- [PATCH] Recognize the SAS number-matching policy and reject incomplete challenges before creating a session or submitting a decision.
 
 Version 8.7.0
 ----------

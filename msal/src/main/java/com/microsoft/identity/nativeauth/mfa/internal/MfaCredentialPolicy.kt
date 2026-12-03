@@ -29,11 +29,11 @@ internal object MfaCredentialPolicy {
                     1 -> metadata(nested)
                     2 -> {
                         hasSignInPolicy = true
-                        signInPolicy(nested, numberMatching, blocked)
+                        signInPolicy(nested, numberMatching, blocked, phonePolicy = true)
                     }
                     3 -> reporting(nested)
                     // Validate the companion data even when its requirements belong to another profile.
-                    4 -> signInPolicy(nested, numberMatching, blocked)
+                    4 -> signInPolicy(nested, numberMatching, blocked, phonePolicy = false)
                     5 -> readMessage(nested) { key, type, source ->
                         valid(key == 1, UNKNOWN_POLICY)
                         if (scalar(type, source, 1) == 1) blocked.add(APPROVAL_PIN_REQUIRED)
@@ -53,10 +53,11 @@ internal object MfaCredentialPolicy {
     }
 
     private fun signInPolicy(
-        bytes: ByteBuffer, numberMatching: Boolean, blocked: MutableSet<MfaApprovalBlockReason>
+        bytes: ByteBuffer, numberMatching: Boolean, blocked: MutableSet<MfaApprovalBlockReason>,
+        phonePolicy: Boolean
     ) {
-        // Proto defaults are device-based push and enabled, not ordinary MFA push.
-        var mode = 0
+        var mode: Int? = null
+        var requiresNumberMatching = false
         readMessage(bytes) { field, wire, input ->
             when (field) {
                 1 -> scalar(wire, input, 1) // Software TOTP setting does not govern this push decision.
@@ -69,7 +70,10 @@ internal object MfaCredentialPolicy {
                         2 -> when (field) {
                             3 -> blocked.add(APP_CONTEXT_REQUIRED)
                             4 -> blocked.add(LOCATION_CONTEXT_REQUIRED)
-                            5 -> if (!numberMatching) blocked.add(NUMBER_MATCHING_DATA_MISSING)
+                            5 -> {
+                                requiresNumberMatching = true
+                                if (!numberMatching) blocked.add(NUMBER_MATCHING_DATA_MISSING)
+                            }
                             6 -> blocked.add(APP_LOCK_REQUIRED)
                         }
                     }
@@ -79,7 +83,9 @@ internal object MfaCredentialPolicy {
                 else -> throw InvalidPolicy(UNKNOWN_POLICY)
             }
         }
-        if (mode != 1 && mode != 2) blocked.add(UNSUPPORTED_MODE)
+        // SAS's number-matching phone policy (EgIoAg==) omits its protobuf mode.
+        val implicitNumberMatching = phonePolicy && mode == null && requiresNumberMatching
+        if (!implicitNumberMatching && mode != 1 && mode != 2) blocked.add(UNSUPPORTED_MODE)
     }
 
     private fun metadata(bytes: ByteBuffer) = readMessage(bytes) { field, wire, input ->

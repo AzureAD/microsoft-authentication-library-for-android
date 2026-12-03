@@ -37,10 +37,19 @@ class MfaCredentialPolicyTest {
             assertEquals(setOf(UNKNOWN_POLICY), reasons(policy(0x10, 1, tag, 1)))
             assertTrue(reasons(policy(0x10, 1, tag, 0)).isEmpty())
         }
+
         assertEquals(setOf(APPROVAL_PIN_REQUIRED),
             reasons(encode(bytes(0x12, 2, 0x10, 1, 0x2a, 2, 0x08, 1))))
         assertEquals(setOf(APP_CONTEXT_REQUIRED, LOCATION_CONTEXT_REQUIRED, APP_LOCK_REQUIRED),
             reasons(policy(0x10, 1, 0x18, 2, 0x20, 2, 0x30, 2)))
+    }
+
+    @Test fun implicitPhoneModeRequiresAnExplicitNumberMatchingPolicy() {
+        assertTrue(reasons("EgIoAg==").isEmpty())
+        assertEquals(setOf(NUMBER_MATCHING_DATA_MISSING), reasons("EgIoAg==", number = false))
+        assertEquals(setOf(UNSUPPORTED_MODE), reasons(policy(0x28, 0)))
+        assertEquals(setOf(UNSUPPORTED_MODE), reasons(policy(0x10, 3, 0x28, 2)))
+        assertEquals(setOf(APP_LOCK_REQUIRED), reasons(policy(0x28, 2, 0x30, 2)))
     }
 
     @Test fun companionPolicyMustAlsoPermitTheDecision() {
@@ -54,6 +63,7 @@ class MfaCredentialPolicyTest {
         assertEquals(setOf(MFA_DISABLED), reasons(combined(0x10, 1, 0x40, 1)))
         assertEquals(setOf(UNKNOWN_POLICY), reasons(combined(0x10, 1, 0x48, 0)))
         assertEquals(setOf(UNSUPPORTED_MODE), reasons(combined()))
+        assertEquals(setOf(UNSUPPORTED_MODE), reasons(combined(0x28, 2)))
     }
 
     @Test fun failsClosedOnAmbiguousMalformedUnknownAndOversizedData() {

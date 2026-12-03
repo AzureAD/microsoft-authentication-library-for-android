@@ -8,7 +8,8 @@ package com.microsoft.identity.nativeauth.mfa
  *
  * Every returned session supports approval and denial, subject to service validation and session
  * validity. Unsupported policy fails retrieval rather than producing a partially actionable session.
- * The expected matching number is never exposed.
+ * A standard number-matching challenge must contain all three entropy values. An incomplete
+ * challenge never yields a session for ordinary approval. The expected matching number is never exposed.
  * @property guid Service-issued sign-in request identifier, not sufficient to reconstruct a session.
  * @property registrationId SDK-validated identifier linking this session to [MfaRegistrationResult].
  * Use this linkage instead of matching account names; it does not replace [guid].
