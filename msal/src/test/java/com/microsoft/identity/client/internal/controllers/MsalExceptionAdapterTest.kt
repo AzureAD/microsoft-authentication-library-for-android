@@ -9,6 +9,8 @@ import com.microsoft.identity.common.java.exception.ArgumentException
 import com.microsoft.identity.common.java.exception.ClientException
 import com.microsoft.identity.common.java.exception.ErrorStrings
 import com.microsoft.identity.common.java.providers.oauth2.AgeAssuranceTargetValidator
+import com.microsoft.identity.common.java.providers.oauth2.AgeAssuranceTargetValidationTestBase
+import com.microsoft.identity.common.java.flighting.CommonFlightsManager
 import com.nimbusds.jwt.JWTClaimsSet
 import com.nimbusds.jwt.PlainJWT
 import org.junit.Assert.assertEquals
@@ -17,7 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
-class MsalExceptionAdapterTest {
+class MsalExceptionAdapterTest : AgeAssuranceTargetValidationTestBase() {
     @Test
     fun argumentExceptionPreservesOperationAndArgumentNames() {
         val brokerException = ArgumentException(
@@ -75,6 +77,25 @@ class MsalExceptionAdapterTest {
                 assertEquals(MsalClientException.AGE_ASSURANCE_TARGET_MISMATCH, converted.errorCode)
                 assertSame(exception, converted.cause)
             }
+        }
+    }
+
+    @Test
+    fun defaultOffPreservesUntargetedReceiptsButExplicitMismatchStillMaps() {
+        CommonFlightsManager.resetFlightsManager()
+        val idToken = PlainJWT(JWTClaimsSet.Builder()
+            .claim("xms_agvt", "+mc").build()).serialize()
+        AgeAssuranceTargetValidator.validate(null, idToken)
+        try {
+            AgeAssuranceTargetValidator.validate(
+                """{"id_token":{"xms_agvs":{"additionalProperties":["target-sm"]}}}""",
+                idToken
+            )
+            fail("Explicit targets must still be validated")
+        } catch (exception: ClientException) {
+            val converted = MsalExceptionAdapter.msalExceptionFromBaseException(exception)
+            assertEquals(MsalClientException.AGE_ASSURANCE_TARGET_MISMATCH, converted.errorCode)
+            assertSame(exception, converted.cause)
         }
     }
 
