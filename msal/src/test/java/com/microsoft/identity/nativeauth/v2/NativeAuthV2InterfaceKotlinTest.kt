@@ -43,6 +43,7 @@ import com.microsoft.identity.common.java.controllers.CommandResult
 import com.microsoft.identity.common.java.eststelemetry.PublicApiId
 import com.microsoft.identity.common.java.exception.BaseException
 import com.microsoft.identity.common.java.logging.DiagnosticContext
+import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SignInAfterResetPasswordCommandParameters
 import com.microsoft.identity.common.java.nativeauth.controllers.results.INativeAuthCommandResult
 import com.microsoft.identity.common.java.nativeauth.controllers.results.NativeAuthV2CommandResult
 import com.microsoft.identity.common.java.nativeauth.controllers.results.NativeAuthV2ResendCodeCommandResult
@@ -80,7 +81,6 @@ import com.microsoft.identity.nativeauth.statemachine.NativeAuthFlowScenarioV2
 import com.microsoft.identity.nativeauth.statemachine.results.NativeAuthResultV2
 import com.microsoft.identity.nativeauth.statemachine.states.AttributesRequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.CodeRequiredStateV2
-import com.microsoft.identity.nativeauth.statemachine.states.MFARequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.MFAVerificationRequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.NativeAuthBaseStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.NewPasswordRequiredStateV2
@@ -571,14 +571,21 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
     }
 
     @Test
-    fun resetPasswordMethodSelectionRejectsUnsupportedChannel() = runTest {
+    fun resetPasswordMethodSelectionMapsUnsupportedChannelFromCommon() = runTest {
         val method = AuthMethod("voice-1", "oob", "+X XXX XXX 34", "voice")
         val state = AuthMethodSelectionRequiredStateV2(
             continuationState = createContinuationState(),
             authMethods = listOf(method),
-            config = NativeAuthPublicClientApplicationConfiguration()
+            config = application.configuration as NativeAuthPublicClientApplicationConfiguration
         )
 
+        enqueueResult(
+            NativeAuthV2CommandResult.NotImplemented(
+                correlationId, "unsupported_challenge_method",
+                "The authentication method is not supported for this flow."
+            ),
+            NativeAuthV2SelectAuthMethodCommand::class
+        )
         val result = state.selectAuthMethod(method)
 
         assertTrue(result is NativeAuthErrorV2)
@@ -981,6 +988,48 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
     }
 
     @Test
+    fun signInAfterResetPasswordHasNoParameterOverloads() {
+        val methods = SignInAfterResetPasswordStateV2::class.java.declaredMethods
+        assertFalse(methods.any { it.name == "signInWithParameters" })
+        val signInMethods = methods.filter { it.name == "signIn" }
+        assertEquals(2, signInMethods.size)
+        assertTrue(signInMethods.all { it.parameterCount == 1 })
+    }
+
+    @Test
+    fun signInAfterResetPasswordDoesNotOverrideRetainedScopesOrClaimsForBothOverloads() = runTest {
+        for (scopes in listOf(emptyList(), listOf("User.Read", "offline_access"))) {
+            for (claims in listOf(null, """{"access_token":{"xms_cc":{"values":["cp1"]}}}""")) {
+                val state = NativeAuthV2ContinuationStateTestFactory.create(
+                    correlationId = correlationId,
+                    scopes = scopes,
+                    claimsRequestJson = claims
+                )
+                val signInState = signInAfterResetState(state)
+                enqueueResult(
+                    INativeAuthCommandResult.Redirect(correlationId, "browser"),
+                    NativeAuthV2SignInAfterResetPasswordCommand::class
+                ) { command ->
+                    val parameters = command.parameters as NativeAuthV2SignInAfterResetPasswordCommandParameters
+                    assertSame(state, parameters.continuationState)
+                    assertEquals(null, parameters.scopes)
+                    assertEquals(null, parameters.claimsRequestJson)
+                    assertEquals(correlationId, parameters.correlationId)
+                }
+
+                assertTrue((signInState.signIn() as NativeAuthErrorV2).isBrowserRequired())
+
+                val future = ResultFuture<NativeAuthResultV2>()
+                signInState.signIn(object : SignInAfterResetPasswordStateV2.SignInCallback {
+                    override fun onResult(result: NativeAuthResultV2) = future.setResult(result)
+                    override fun onError(exception: BaseException) = future.setException(exception)
+                })
+                assertTrue((future.get(30, TimeUnit.SECONDS) as NativeAuthErrorV2).isBrowserRequired())
+            }
+        }
+    }
+
+    @Test
     fun submitNewPasswordMapsAllResultKinds() = runTest {
         val codeState = codeRequiredState()
         enqueueResult(
@@ -1259,7 +1308,7 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
         assertNotImplemented(NewPasswordRequiredStateV2("correlation-id", scenario, config).submitNewPassword("password".toCharArray()))
         assertNotImplemented(SignInAfterResetPasswordStateV2("correlation-id", scenario, config).signIn())
         assertInvalidState(AttributesRequiredStateV2("correlation-id", scenario, config).submitAttributes(attributes))
-        assertInvalidState(MFARequiredStateV2("correlation-id", scenario, config).selectAuthMethod(authMethod))
+        assertInvalidState(AuthMethodSelectionRequiredStateV2("correlation-id", scenario, config).selectAuthMethod(authMethod))
         assertInvalidState(
             AuthMethodSelectionRequiredStateV2(
                 "correlation-id",
@@ -1399,7 +1448,9 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
         }
     }
 
-    private suspend fun signInAfterResetState(): SignInAfterResetPasswordStateV2 {
+    private suspend fun signInAfterResetState(
+        continuationState: NativeAuthV2ContinuationState = createContinuationState()
+    ): SignInAfterResetPasswordStateV2 {
         val codeState = codeRequiredState()
         enqueueResult(
             NativeAuthV2CommandResult.NewPasswordRequired(correlationId, createContinuationState()),
@@ -1410,7 +1461,7 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
         enqueueResult(
             NativeAuthV2CommandResult.SignInAfterResetPasswordRequired(
                 correlationId,
-                createContinuationState()
+                continuationState
             ),
             NativeAuthV2SubmitNewPasswordCommand::class
         )
@@ -1534,12 +1585,11 @@ class NativeAuthV2InterfaceKotlinTest : PublicClientApplicationAbstractTest() {
     private fun exhaustiveWhen(result: NativeAuthResultV2): String = when (result) {
         is NativeAuthResultV2.Complete -> "complete"
         is NativeAuthResultV2.CodeRequired -> "code"
-        is NativeAuthResultV2.AuthMethodSelectionRequired -> "resetPasswordMethod"
+        is NativeAuthResultV2.AuthMethodSelectionRequired -> "authMethodSelection"
         is NativeAuthResultV2.PasswordRequired -> "password"
         is NativeAuthResultV2.NewPasswordRequired -> "newPassword"
         is NativeAuthResultV2.SignInAfterResetPasswordRequired -> "signInAfterResetPassword"
         is NativeAuthResultV2.AttributesRequired -> "attributes"
-        is NativeAuthResultV2.MFARequired -> "mfa"
         is NativeAuthResultV2.MFAVerificationRequired -> "mfaVerification"
         is NativeAuthResultV2.StrongAuthRegistrationRequired -> "strongAuthRegistration"
         is NativeAuthResultV2.StrongAuthVerificationRequired -> "strongAuthVerification"
