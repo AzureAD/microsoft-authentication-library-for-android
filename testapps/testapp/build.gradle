@@ -122,5 +122,5 @@ dependencies {
     compileOnly "org.projectlombok:lombok:$rootProject.ext.lombokVersion"
     annotationProcessor "org.projectlombok:lombok:$rootProject.ext.lombokVersion"
 
-    implementation("io.opentelemetry:opentelemetry-sdk:1.18.0")
+    implementation("io.opentelemetry:opentelemetry-sdk:$rootProject.ext.openTelemetryVersion")
 }
