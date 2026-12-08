@@ -3,9 +3,9 @@ MSAL Wiki : https://github.com/AzureAD/microsoft-authentication-library-for-andr
 vNext
 ----------
 
-Version 0.045.3325-RC1
+Version 0.045.3325-RC2
 ----------
-- [PATCH] Update common @0.045.3325-RC1
+- [PATCH] Update common @0.045.3325-RC2
 - [PATCH] Disable failing MSAL E2E tests. (AB#3835047) (#2658).
 - [PATCH] [Bug fix] Replace incorrect Native Auth V2 MFA selection state, Fixes AB#3809168 (#2643)
 - [PATCH] Sign-in after sign-up or password reset should not take scopes or claims, fixes AB#3809042 (#2642)
