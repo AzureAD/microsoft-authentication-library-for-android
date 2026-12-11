@@ -6,6 +6,8 @@
 name: $(date:yyyyMMdd)$(rev:.r)
 trigger: none
 variables:
+- name: coverageBaseRevision
+  value: $[ resources.repositories['msal-dev'].version ]
 - name: BuildParameters.jdkVersion
   value: 1.17
 - name: BuildParameters.jdkArchitecture
@@ -170,6 +172,8 @@ stages:
   - template: azure-pipelines/code-coverage/compare-code-coverage.yml@common
     parameters:
       commonRepoAlias: common
+      sourceRepoAlias: self
+      baseSourceRevision: $(coverageBaseRevision)
       dependsOn:
         - build_and_test
 ...
