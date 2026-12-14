@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 // Protocol adapted from public MSAL for Apple, commit 427db06c893b7ea229a3a19dee1cb0011fbf3777.
+@file:OptIn(com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa.internal
 
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters

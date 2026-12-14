@@ -66,7 +66,6 @@ import com.microsoft.identity.common.java.nativeauth.authorities.NativeAuthCIAMA
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.MFAChallengeAuthMethodCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.MFASubmitChallengeCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2ResendCodeCommandParameters;
-import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SelectMFAMethodCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SelectAuthMethodCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SignInAfterResetPasswordCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SignInAfterSignUpCommandParameters;
@@ -102,6 +101,7 @@ import com.microsoft.identity.common.logging.Logger;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -1267,20 +1267,14 @@ public class CommandParametersAdapter {
      * @param configuration PCA configuration
      * @param tokenCache token cache for storing results
      * @param continuationState opaque continuation state from the completed sign-up flow
-     * @param scopes (Optional) scopes to request for the resulting access token
-     * @param claimsRequest (Optional) claims request to send with the token request
      * @return Command parameter object
      */
     public static NativeAuthV2SignInAfterSignUpCommandParameters createNativeAuthV2SignInAfterSignUpCommandParameters(
             @NonNull final NativeAuthPublicClientApplicationConfiguration configuration,
             @NonNull final OAuth2TokenCache tokenCache,
-            @NonNull final NativeAuthV2ContinuationState continuationState,
-            @Nullable final List<String> scopes,
-            @Nullable final ClaimsRequest claimsRequest) throws ClientException {
+            @NonNull final NativeAuthV2ContinuationState continuationState) throws ClientException {
 
         final NativeAuthCIAMAuthority authority = ((NativeAuthCIAMAuthority) configuration.getDefaultAuthority());
-
-        final String claimsRequestJson = ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest);
 
         final AbstractAuthenticationScheme authenticationScheme = AuthenticationSchemeFactory.createScheme(
                 AndroidPlatformComponentsFactory.createFromContext(configuration.getAppContext()),
@@ -1305,8 +1299,8 @@ public class CommandParametersAdapter {
                         .challengeType(configuration.getChallengeTypes())
                         .requestInterceptor(configuration.getRequestInterceptor())
                         .continuationState(continuationState)
-                        .scopes(scopes)
-                        .claimsRequestJson(claimsRequestJson)
+                        .scopes(null)
+                        .claimsRequestJson(null)
                         .correlationId(continuationState.getCorrelationId())
                         .build();
 
@@ -1466,37 +1460,7 @@ public class CommandParametersAdapter {
             @NonNull final NativeAuthPublicClientApplicationConfiguration configuration,
             @NonNull final OAuth2TokenCache tokenCache,
             @NonNull final NativeAuthV2ContinuationState continuationState) throws ClientException {
-        return createNativeAuthV2SignInAfterResetPasswordCommandParameters(
-                configuration,
-                tokenCache,
-                continuationState,
-                null,
-                null
-        );
-    }
-
-    /**
-     * Creates command parameters for [[com.microsoft.identity.common.nativeauth.internal.commands.NativeAuthV2SignInAfterResetPasswordCommand]].
-     *
-     * The reset-password flow supplies no scopes or claims at its start, so this step is the sole
-     * source of both, matching MSAL iOS/macOS.
-     *
-     * @param configuration      PCA configuration
-     * @param tokenCache         token cache for storing results
-     * @param continuationState  the continuation state produced by the completed reset password flow
-     * @param scopes             (Optional) scopes to request for the resulting access token.
-     * @param claimsRequest      (Optional) claims request to send with the token request.
-     */
-    public static NativeAuthV2SignInAfterResetPasswordCommandParameters createNativeAuthV2SignInAfterResetPasswordCommandParameters(
-            @NonNull final NativeAuthPublicClientApplicationConfiguration configuration,
-            @NonNull final OAuth2TokenCache tokenCache,
-            @NonNull final NativeAuthV2ContinuationState continuationState,
-            @Nullable final List<String> scopes,
-            @Nullable final ClaimsRequest claimsRequest) throws ClientException {
-
         final NativeAuthCIAMAuthority authority = ((NativeAuthCIAMAuthority) configuration.getDefaultAuthority());
-
-        final String claimsRequestJson = ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest);
 
         final AbstractAuthenticationScheme authenticationScheme = AuthenticationSchemeFactory.createScheme(
                 AndroidPlatformComponentsFactory.createFromContext(configuration.getAppContext()),
@@ -1521,8 +1485,8 @@ public class CommandParametersAdapter {
                         .challengeType(configuration.getChallengeTypes())
                         .requestInterceptor(configuration.getRequestInterceptor())
                         .continuationState(continuationState)
-                        .scopes(scopes)
-                        .claimsRequestJson(claimsRequestJson)
+                        .scopes(null)
+                        .claimsRequestJson(null)
                         .clientId(configuration.getClientId())
                         .correlationId(continuationState.getCorrelationId())
                         .build();
@@ -1634,57 +1598,7 @@ public class CommandParametersAdapter {
     }
 
     /**
-     * Creates command parameter for [[com.microsoft.identity.common.nativeauth.internal.commands.NativeAuthV2SelectMFAMethodCommand]] of Native Auth.
-     *
-     * @param configuration PCA configuration
-     * @param tokenCache token cache for storing results
-     * @param methodId server-issued ID of the authentication method the app selected
-     * @param continuationState opaque continuation state from the previous V2 response
-     * @return Command parameter object
-     */
-    public static NativeAuthV2SelectMFAMethodCommandParameters createNativeAuthV2SelectMFAMethodCommandParameters(
-            @NonNull final NativeAuthPublicClientApplicationConfiguration configuration,
-            @NonNull final OAuth2TokenCache tokenCache,
-            @NonNull final String methodId,
-            @NonNull final NativeAuthV2ContinuationState continuationState) throws ClientException {
-
-        final NativeAuthCIAMAuthority authority = ((NativeAuthCIAMAuthority) configuration.getDefaultAuthority());
-
-        final AbstractAuthenticationScheme authenticationScheme = AuthenticationSchemeFactory.createScheme(
-                AndroidPlatformComponentsFactory.createFromContext(configuration.getAppContext()),
-                null
-        );
-
-        final NativeAuthV2SelectMFAMethodCommandParameters commandParameters =
-                NativeAuthV2SelectMFAMethodCommandParameters.builder()
-                        .platformComponents(AndroidPlatformComponentsFactory.createFromContext(configuration.getAppContext()))
-                        .applicationName(configuration.getAppContext().getPackageName())
-                        .applicationVersion(getPackageVersion(configuration.getAppContext()))
-                        .clientId(configuration.getClientId())
-                        .isSharedDevice(configuration.getIsSharedDevice())
-                        .redirectUri(configuration.getRedirectUri())
-                        .oAuth2TokenCache(tokenCache)
-                        .requiredBrokerProtocolVersion(configuration.getRequiredBrokerProtocolVersion())
-                        .sdkType(SdkType.MSAL)
-                        .sdkVersion(PublicClientApplication.getSdkVersion())
-                        .powerOptCheckEnabled(configuration.isPowerOptCheckForEnabled())
-                        .authority(authority)
-                        .authenticationScheme(authenticationScheme)
-                        .challengeType(configuration.getChallengeTypes())
-                        .requestInterceptor(configuration.getRequestInterceptor())
-                        .capabilities(configuration.getCapabilities())
-                        .methodId(methodId)
-                        .continuationState(continuationState)
-                        .scopes(continuationState.scopesForTokenRequest())
-                        .claimsRequestJson(continuationState.claimsRequestJsonForTokenRequest())
-                        .correlationId(continuationState.getCorrelationId())
-                        .build();
-
-        return commandParameters;
-    }
-
-    /**
-     * Creates parameters for a first-factor method selected during password reset or after V2 sign-up.
+     * Creates parameters for a selected Native Auth V2 authentication method.
      *
      * @param configuration PCA configuration
      * @param tokenCache token cache for storing results

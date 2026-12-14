@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+@file:OptIn(ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa
 
 import android.content.Context
@@ -91,7 +93,7 @@ class MfaJavaInteropTest {
             loader.loadClass("JavaMfaConsumer")
                 .getMethod("exercise", MfaSdkManager::class.java, MfaAuthSession::class.java)
                 .invoke(null, MfaTestFixture().manager(),
-                    MfaAuthSession.create("session", "registration", "Account", "user", false))
+                    MfaAuthSession.create("session", "registration", "Account", "user", false, emptyMap()))
         }
     }
 }

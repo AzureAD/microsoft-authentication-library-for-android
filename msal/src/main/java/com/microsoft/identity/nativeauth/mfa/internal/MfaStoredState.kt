@@ -1,5 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+@file:OptIn(com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa.internal
 
 import com.google.gson.annotations.SerializedName

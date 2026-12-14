@@ -1,8 +1,11 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 
+@file:OptIn(ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa
 
+import android.content.Context
 import java.util.UUID
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
@@ -17,8 +20,21 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.`when`
 
 class MfaPublicApiTest {
+    @Test
+    fun `UI and service callers get the same manager`() {
+        val uiContext = mock(android.app.Activity::class.java)
+        val serviceContext = mock(android.app.Service::class.java)
+        val app = mock(Context::class.java)
+        `when`(app.packageName).thenReturn("test.app")
+        `when`(uiContext.applicationContext).thenReturn(app)
+        `when`(serviceContext.applicationContext).thenReturn(app)
+        assertSame(MfaSdkManager.getInstance(uiContext), MfaSdkManager.getInstance(serviceContext))
+    }
+
     @Test
     fun `manager API does not expose kotlinx coroutine types`() {
         for (method in MfaSdkManager::class.java.methods) {
@@ -31,6 +47,8 @@ class MfaPublicApiTest {
     @Test
     fun `public value models do not expose generated copy or destructuring methods`() {
         for (type in listOf(
+            MfaRegistrationParameters.QrCode::class.java,
+            MfaRegistrationParameters.Activation::class.java,
             MfaRegistrationResult::class.java,
             MfaAction.Approve::class.java
         )) {
@@ -44,6 +62,17 @@ class MfaPublicApiTest {
     @Test
     fun `public value models compare every field and retain value hashing`() {
         val cases = listOf(
+            listOf(
+                MfaRegistrationParameters.QrCode("text"),
+                MfaRegistrationParameters.QrCode("text"),
+                MfaRegistrationParameters.QrCode("other")
+            ),
+            listOf(
+                MfaRegistrationParameters.Activation("code", "url"),
+                MfaRegistrationParameters.Activation("code", "url"),
+                MfaRegistrationParameters.Activation("other", "url"),
+                MfaRegistrationParameters.Activation("code", "other")
+            ),
             listOf(
                 MfaRegistrationResult("registration", "Account", "user"),
                 MfaRegistrationResult("registration", "Account", "user"),
@@ -85,7 +114,6 @@ class MfaPublicApiTest {
             assertEquals(error.correlationId, UUID.fromString(error.correlationId).toString())
             assertTrue("$name must get a new operation ID", correlationIds.add(error.correlationId))
         }
-
     }
 
     @Test
@@ -133,12 +161,23 @@ class MfaPublicApiTest {
             MfaRegistrationParameters.QrCode(sensitive),
             MfaRegistrationParameters.Activation(sensitive, sensitive),
             MfaRegistrationResult(sensitive, sensitive, sensitive),
-            MfaAuthSession.create(sensitive, sensitive, sensitive, sensitive, true),
+            MfaAuthSession.create(sensitive, sensitive, sensitive, sensitive, true, mapOf("opaque" to sensitive)),
             MfaAction.Approve(sensitive)
         )
 
         for (model in models) {
             assertFalse("${model.javaClass.simpleName} must redact its values", model.toString().contains(sensitive))
+        }
+    }
+
+    @Test
+    fun `notification data is an immutable snapshot`() {
+        val data = mutableMapOf("opaque" to "original")
+        val session = MfaAuthSession.create("id", "registration", "account", "user", false, data)
+        data.clear()
+        assertEquals(mapOf("opaque" to "original"), session.notificationData)
+        org.junit.Assert.assertThrows(UnsupportedOperationException::class.java) {
+            (session.notificationData as MutableMap).clear()
         }
     }
 
@@ -150,7 +189,8 @@ class MfaPublicApiTest {
             registrationId = "registration-id",
             accountName = "Account display",
             username = "user@example.invalid",
-            requiresNumberMatching = true
+            requiresNumberMatching = true,
+            notificationData = emptyMap()
         )
         return listOf(
             "updatePushRegistration" to { manager.updatePushRegistration("opaque-fcm-token") },

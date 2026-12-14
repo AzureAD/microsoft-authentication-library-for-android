@@ -2,9 +2,17 @@ MSAL Wiki : https://github.com/AzureAD/microsoft-authentication-library-for-andr
 
 vNext
 ----------
-- [PATCH] Require MFA SDK operations, including push handling, to run in the application's default process.
+- [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process.
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps.
-- [PATCH] Recognize the SAS number-matching policy and reject incomplete challenges before creating a session or submitting a decision.
+- [PATCH] Require complete SAS number-matching challenges before creating sessions or submitting decisions.
+- [PATCH] Disable failing MSAL E2E tests. (AB#3835047) (#2658).
+
+Version 8.7.1
+----------
+- [PATCH] Update common @25.1.1
+- [PATCH] Replace Native Auth V2 MFARequiredStateV2 and MFARequired results with AuthMethodSelectionRequired.
+- [PATCH] Remove Native Auth V2 sign-in parameter overloads after sign-up and password reset.
+- [PATCH] Remove experimental API warnings from Native Auth V2 public client entry points. (AB#3830932) (#2654).
 
 Version 8.7.0
 ----------

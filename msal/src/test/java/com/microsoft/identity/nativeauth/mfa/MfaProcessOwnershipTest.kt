@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+@file:OptIn(ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa
 
 import android.app.ActivityManager
@@ -44,7 +46,7 @@ class MfaProcessOwnershipTest {
         val app = RuntimeEnvironment.getApplication()
         val owner = "${app.packageName}:primary"
         app.applicationInfo.processName = owner
-        val manager = MfaSdkManager.create(app)
+        val manager = MfaSdkManager.getInstance(app)
 
         fun assertPushRejected() {
             val error = assertThrows(MfaSdkException::class.java) {

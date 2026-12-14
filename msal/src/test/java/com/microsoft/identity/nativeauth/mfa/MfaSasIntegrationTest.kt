@@ -1,5 +1,7 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
+@file:OptIn(ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa
 
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.HOST
@@ -275,6 +277,34 @@ class MfaSasIntegrationTest {
         assertTrue(error { manager.respond(session, MfaAction.Deny) }.isInvalidChallenge())
         assertTrue(error { fixture.manager(store).handlePushNotification(auth()) }.isInvalidChallenge())
         assertEquals(1, operations(fixture).count { it == "PhoneAppPinValidation" })
+    }
+
+    @Test
+    fun `tap refreshes the exact pushed or pulled request after restart without submitting a decision`() = runBlocking {
+        for (pull in listOf(false, true)) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val session = (if (pull) manager.pullPendingNotifications() else manager.handlePushNotification(auth())).single()
+            val tap = session.notificationData
+            val restarted = fixture.manager(store)
+            val before = fixture.requests.size
+            assertEquals("UNKNOWN_ACCOUNT", error {
+                restarted.handlePushNotification(tap + ("registrationId" to "unknown"))
+            }.errorMessage)
+            assertEquals("INVALID_NOTIFICATION", error {
+                restarted.handlePushNotification(tap + ("url" to HOST))
+            }.errorMessage)
+            assertEquals(before, fixture.requests.size)
+            val refreshed = restarted.handlePushNotification(tap).single()
+            assertEquals(session.guid, refreshed.guid)
+            assertEquals(session.registrationId, refreshed.registrationId)
+            assertEquals(listOf("PhoneAppAuthentication"), operations(fixture).drop(before))
+            assertSame(refreshed, restarted.handlePushNotification(tap).single())
+            assertEquals(before + 2, fixture.requests.size)
+            assertEquals(MfaDecision.DENIED, restarted.respond(refreshed, MfaAction.Deny))
+            assertTrue(error { fixture.manager(store).handlePushNotification(tap) }.isInvalidChallenge())
+        }
     }
 
     @Test

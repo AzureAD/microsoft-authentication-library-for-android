@@ -31,7 +31,12 @@ import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
  * service runs in another process, forward the notification or token to the default process
  * instead of calling this SDK there. A non-owner or unidentified process gets a general
  * [MfaSdkException] before MFA storage or the network is accessed.
+ * Use [getInstance] from both UI and push-service components in the default process.
+ *
+ * Warning: This API is experimental. It may be changed in the future without notice.
+ * Do not use in production applications.
  */
+@ExperimentalMfaApi
 class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
     private val engine by lazy(engineProvider)
     /**
@@ -48,6 +53,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * of resumability after process restart. Supplying the old token does not resolve an uncertain
      * update. A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
      * @param deviceToken Opaque raw FCM token. Never log it.
      * @throws MfaSdkException If validation, rotation or persistence fails.
      */
@@ -66,6 +74,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * confirmation responses and local-save failures may leave an activated remote method.
      * No automatic retry, reconciliation, compensating deletion or durable enrollment resumption
      * is promised. A new enrollment attempt is not recovery of a previous uncertain attempt.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
      * @param registrationParameters Activation material. Never log it.
      * @throws MfaSdkException If input, enrollment, confirmation or persistence fails.
      */
@@ -78,6 +89,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      *
      * Returns an empty list when none exist and excludes pending enrollment.
      * Listing does not detect server-side removal or prove current validity.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
      * @throws MfaSdkException If local storage cannot be read.
      */
     suspend fun registeredAuthMethods(): List<MfaRegistrationResult> =
@@ -93,9 +107,15 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * without a service call; malformed or mismatched MFA input throws rather than appearing empty.
      *
      * Returned sessions support both approval and denial; unsupported policy fails retrieval.
-     * The host owns notification/background lifecycle and explicit user interaction. Delivery or a
-     * notification tap alone is not approval.
-     * @param payload FCM data map. Never log its contents.
+     * On delivery, pass the FCM data map. For each returned session, copy its entire
+     * [MfaAuthSession.notificationData] into a request-specific, explicit, immutable `PendingIntent`.
+     * On tap, pass that map unchanged to this method on the current manager to retrieve that
+     * request if still pending, even after process death. Handle validation pushes only on
+     * delivery. Neither delivery nor a tap submits a decision.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     * @param payload FCM data on delivery or SDK-issued notification data on tap. Never log it.
      * @throws MfaSdkException If recognized input, association, policy or service validation fails.
      */
     suspend fun handlePushNotification(payload: Map<String, String>): List<MfaAuthSession> =
@@ -108,6 +128,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * unsupported policy throws instead of returning misleading empty or partial results.
      * Every returned session supports approval and denial, subject to current service validation.
      * Retain the original session for [respond]; the host owns presentation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
      * @throws MfaSdkException If any account check, session fetch or policy validation fails.
      */
     suspend fun pullPendingNotifications(): List<MfaAuthSession> = mfaOperation { engine.pull() }
@@ -127,38 +150,72 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Wrong-number continuation requires a confirmed service contract, not an assumed retry allowance.
      * Failed approval throws rather than returning [MfaDecision.DENIED]. An acknowledgment does not
      * mean sign-in completed or a token was issued.
-     * @param session Original object returned by this manager, not a reconstructed identifier.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     * @param session Exact object returned by this manager, including one retrieved on tap.
+     * Do not persist or reconstruct it.
      * @param action Explicit user choice; never log a supplied matching number.
      * @throws MfaSdkException If the session, number, policy or service acknowledgment is invalid.
      */
     suspend fun respond(session: MfaAuthSession, action: MfaAction): MfaDecision =
         mfaOperation { engine.respond(session, action) }
 
-    /** Java variant of [updatePushRegistration]; completion follows [MfaCallback]'s background contract. */
+    /**
+     * Java variant of [updatePushRegistration]; completion follows [MfaCallback]'s background contract.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun updatePushRegistration(deviceToken: String, callback: MfaCallback<Void?>): MfaOperation =
         launchMfaOperation(callback) { updatePushRegistration(deviceToken); null }
 
-    /** Java variant of [registerAuthMethod]; delegates to the same suspend operation. */
+    /**
+     * Java variant of [registerAuthMethod]; delegates to the same suspend operation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun registerAuthMethod(
         registrationParameters: MfaRegistrationParameters,
         callback: MfaCallback<MfaRegistrationResult>
     ): MfaOperation = launchMfaOperation(callback) { registerAuthMethod(registrationParameters) }
 
-    /** Java variant of [registeredAuthMethods]; delegates to the same suspend operation. */
+    /**
+     * Java variant of [registeredAuthMethods]; delegates to the same suspend operation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun registeredAuthMethods(callback: MfaCallback<List<MfaRegistrationResult>>): MfaOperation =
         launchMfaOperation(callback) { registeredAuthMethods() }
 
-    /** Java variant of [handlePushNotification]; delegates to the same suspend operation. */
+    /**
+     * Java variant of [handlePushNotification]; delegates to the same suspend operation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun handlePushNotification(
         payload: Map<String, String>,
         callback: MfaCallback<List<MfaAuthSession>>
     ): MfaOperation = launchMfaOperation(callback) { handlePushNotification(payload) }
 
-    /** Java variant of [pullPendingNotifications]; delegates to the same suspend operation. */
+    /**
+     * Java variant of [pullPendingNotifications]; delegates to the same suspend operation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun pullPendingNotifications(callback: MfaCallback<List<MfaAuthSession>>): MfaOperation =
         launchMfaOperation(callback) { pullPendingNotifications() }
 
-    /** Java variant of [respond]; delegates to the same suspend operation. */
+    /**
+     * Java variant of [respond]; delegates to the same suspend operation.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
     fun respond(
         session: MfaAuthSession,
         action: MfaAction,
@@ -173,10 +230,13 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
          * Returns the process-wide manager for the hosting application. Only the application context
          * is retained; the first operation checks process ownership before initializing storage
          * or service clients.
-         * @param context Hosting Android context.
+         *
+         * Warning: This API is experimental. It may be changed in the future without notice.
+         * Do not use in production applications.
+         * @param context Any host app context, including an Activity or Service.
          */
         @JvmStatic
-        fun create(context: Context): MfaSdkManager {
+        fun getInstance(context: Context): MfaSdkManager {
             val app = context.applicationContext
             return synchronized(instances) {
                 instances.getOrPut(app.packageName) {

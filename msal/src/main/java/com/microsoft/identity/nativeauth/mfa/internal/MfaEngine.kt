@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT License.
 // Wire shapes adapted from public MSAL for Apple, commit 427db06c893b7ea229a3a19dee1cb0011fbf3777.
+@file:OptIn(com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi::class)
+
 package com.microsoft.identity.nativeauth.mfa.internal
 
 import com.microsoft.identity.nativeauth.mfa.MfaAction
@@ -20,6 +22,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+private const val TAP_TYPE = "msal.mfa.notificationTap"
 
 internal class MfaEngine(
     private val store: MfaStore,
@@ -135,10 +139,20 @@ internal class MfaEngine(
         mutex.withLock { load().accounts.map { it.display() } }
 
     suspend fun handlePush(payload: Map<String, String>): List<MfaAuthSession> {
-        if (payload["type"] !in setOf("auth", "validate")) return emptyList()
+        val type = payload["type"]
+        if (type !in setOf("auth", "validate", TAP_TYPE)) return emptyList()
         requireMfa(payload.size <= 64 && payload.all { it.key.length <= 128 && it.value.length <= 8192 },
             MfaErrorCode.INVALID_NOTIFICATION)
         val guid = canonicalGuid(payload["guid"], MfaErrorCode.INVALID_NOTIFICATION)
+        if (type == TAP_TYPE) {
+            requireMfa(payload.keys == setOf("type", "guid", "registrationId"), MfaErrorCode.INVALID_NOTIFICATION)
+            val account = mutex.withLock {
+                load().accounts.singleOrNull { it.id == payload["registrationId"] }
+                    ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
+            }
+            // Tap data identifies the request; only stored routing and a fresh service response are trusted.
+            return listOf(fetch(guid, MfaEndpointPolicy.service(account.endpoint), account, "", refresh = true).publicValue)
+        }
         val endpoint = MfaEndpointPolicy.notification(payload["url"] ?: fail(MfaErrorCode.INVALID_NOTIFICATION))
         if (payload["type"] == "validate") {
             validatePush(guid, endpoint, payload)
@@ -330,7 +344,9 @@ internal class MfaEngine(
                 dosPreventer = optional("dosPreventer")?.takeIf { it.isNotBlank() } ?: latestAccount.dosPreventer)
             commit(state.copy(accounts = state.accounts.map { if (it.id == expected.id) merged else it }))
             Session(existing?.publicValue ?: MfaAuthSession.create(
-                id, expected.id, expected.name, expected.username, number), merged, endpoint).also { sessions[id] = it }
+                id, expected.id, expected.name, expected.username, number,
+                mapOf("type" to TAP_TYPE, "guid" to id, "registrationId" to expected.id)
+            ), merged, endpoint).also { sessions[id] = it }
         }
     }
 

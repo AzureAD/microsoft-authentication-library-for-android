@@ -3,6 +3,8 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -11,7 +13,13 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Java cancellation control for one callback-based MFA operation, without exposing a coroutine Job. */
+/**
+ * Java cancellation control for one callback-based MFA operation, without exposing a coroutine Job.
+ *
+ * Warning: This API is experimental. It may be changed in the future without notice.
+ * Do not use in production applications.
+ */
+@ExperimentalMfaApi
 fun interface MfaOperation {
     /**
      * Requests cooperative cancellation. Thread-safe, idempotent and non-blocking.
@@ -28,6 +36,16 @@ fun interface MfaOperation {
      * mechanism delivering that terminal callback.
      */
     fun cancel()
+}
+
+private fun CancellationException.wrapsRequest(request: CancellationException): Boolean {
+    val seen = Collections.newSetFromMap(IdentityHashMap<CancellationException, Boolean>())
+    var current: Throwable? = this
+    while (current is CancellationException && seen.add(current)) {
+        if (current === request) return true
+        current = current.cause
+    }
+    return false
 }
 
 @JvmSynthetic
@@ -48,7 +66,7 @@ internal fun <T> launchMfaOperation(
                 val exception = result.exceptionOrNull()
                 val request = cancellation
                 outcome = if (exception is CancellationException && request != null &&
-                    (exception === request || exception.cause === request)
+                    exception.wrapsRequest(request)
                 ) {
                     Result.failure(request)
                 } else {
