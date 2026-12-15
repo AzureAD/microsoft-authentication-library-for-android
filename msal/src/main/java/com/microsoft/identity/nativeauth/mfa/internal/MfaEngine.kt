@@ -41,24 +41,37 @@ internal class MfaEngine(
     suspend fun updatePushRegistration(token: String) = updates.withLock {
         requireMfa(token.isNotBlank() && token.toByteArray().size <= 4096 &&
             token.none { it.isISOControl() || it.isWhitespace() }, MfaErrorCode.INVALID_CONFIGURATION)
-        val accounts = mutex.withLock {
+        val accountIds = mutex.withLock {
             requireMfa(pending == null, MfaErrorCode.OPERATION_IN_PROGRESS)
             val state = load()
-            requireMfa(state.blockedTokenUpdates.isEmpty(), MfaErrorCode.OUTCOME_UNKNOWN)
             commit(state.copy(token = token))
             updating = true
-            state.accounts.filter { it.token != token }
+            state.accounts.map { it.id }
         }
         val validationGuids = mutableSetOf<String>()
         try {
-            for (account in accounts) {
+            for (id in accountIds) {
                 currentCoroutineContext().ensureActive()
-                val operation = mutex.withLock {
+                val operation = mutex.withLock reserve@{
                     val state = load()
+                    val account = state.accounts.single { it.id == id }
+                    if (account.token == token || id in state.blockedTokenUpdates) return@reserve null
+                    val endpoint = MfaEndpointPolicy.service(account.endpoint)
+                    // A late validation identifies only its host and tenant, not its registration.
+                    // Older guards did not record the start endpoint, which may since have changed.
+                    if (state.accounts.any { other ->
+                        other.id in state.blockedTokenUpdates && other.tenantId.equals(account.tenantId, true) &&
+                            (other.tokenUpdateEndpoint == null ||
+                                URI(other.tokenUpdateEndpoint).host.equals(endpoint.host, true))
+                    }) return@reserve null
                     // This guard survives a lost response, cancellation or process death.
-                    commit(state.copy(blockedTokenUpdates = state.blockedTokenUpdates + account.id))
-                    Pending(token, MfaEndpointPolicy.service(account.endpoint), account, validationGuids).also { pending = it }
-                }
+                    commit(state.copy(blockedTokenUpdates = state.blockedTokenUpdates + id,
+                        accounts = state.accounts.map {
+                            if (it.id == id) it.copy(tokenUpdateEndpoint = account.endpoint) else it
+                        }))
+                    Pending(token, endpoint, account, validationGuids).also { pending = it }
+                } ?: continue
+                val account = checkNotNull(operation.account)
                 try {
                     val response = client.phoneApp("phoneAppStartDeviceTokenChangeV2Request",
                         operation.endpoint, listOf(
@@ -77,6 +90,11 @@ internal class MfaEngine(
                 } finally {
                     clearPending(operation)
                 }
+            }
+            mutex.withLock {
+                val state = load()
+                requireMfa(state.blockedTokenUpdates.isEmpty() && state.accounts.all { it.token == token },
+                    MfaErrorCode.OUTCOME_UNKNOWN)
             }
         } finally {
             withContext(NonCancellable) { mutex.withLock { updating = false } }
@@ -112,15 +130,16 @@ internal class MfaEngine(
             val objectId = info.required("AzureObjectId")
             val validation = awaitValidation(operation)
             // No service-defined group-key-to-activation binding is established for this client.
-            val validationUsername = validation.first.required("username")
-            requireMfa(validationUsername.equals(username, true), MfaErrorCode.INVALID_NOTIFICATION)
-            val name = validation.first.required("accountName")
-            val dos = validation.first.required("dosPreventer")
+            val validationUsername = validation.response.required("username")
+            requireMfa(validationUsername.equals(username, true) &&
+                (validation.tenantId == null || validation.tenantId.equals(tenant, true)), MfaErrorCode.INVALID_NOTIFICATION)
+            val name = validation.response.required("accountName")
+            val dos = validation.response.required("dosPreventer")
             val confirmed = client.activation("ConfirmActivation", activation.endpoint,
                 listOf(MfaXml("confirmationCode", confirmation)))
             val account = MfaStoredState.Account(confirmed.required("phoneAppDetailId"),
-                name, username, secret, tenant, objectId, validation.second.toString(), operation.token, dos,
-                groupKey = validation.first.optional("groupKey").orEmpty())
+                name, username, secret, tenant, objectId, validation.endpoint.toString(), operation.token, dos,
+                groupKey = validation.response.optional("groupKey").orEmpty())
             withContext(NonCancellable) {
                 mutex.withLock {
                     requireMfa(pending === operation)
@@ -176,6 +195,7 @@ internal class MfaEngine(
     }
 
     private suspend fun validatePush(guid: String, endpoint: URI, payload: Map<String, String>) {
+        val tenantId = payload["tenantId"]
         val operation = mutex.withLock {
             load()
             val p = pending ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
@@ -185,7 +205,7 @@ internal class MfaEngine(
             requireMfa((payload["validationScenario"] ?: scenario) == scenario,
                 MfaErrorCode.INVALID_NOTIFICATION)
             if (p.account != null) {
-                requireMfa(payload["tenantId"] == p.account.tenantId &&
+                requireMfa(tenantId == p.account.tenantId &&
                     payload["oathCounter"]?.toLongOrNull()?.let { it >= 0 } == true,
                     MfaErrorCode.INVALID_NOTIFICATION)
                 requireMfa(p.validationGuids.add(guid), MfaErrorCode.INVALID_NOTIFICATION)
@@ -234,7 +254,7 @@ internal class MfaEngine(
                         requireMfa(pending === operation, MfaErrorCode.INVALID_NOTIFICATION)
                     }
                     operation.completionConfirmed = true
-                    operation.result.complete(response to endpoint)
+                    operation.result.complete(Validation(response, endpoint, tenantId))
                 }
             }
         } catch (error: CancellationException) {
@@ -252,9 +272,9 @@ internal class MfaEngine(
         val current = state.accounts.singleOrNull { it.id == account.id }
         requireMfa(current != null && account.id in state.blockedTokenUpdates &&
             current.token == account.token && current.objectId == account.objectId &&
-            current.tenantId == account.tenantId && state.token == operation.token, MfaErrorCode.OUTCOME_UNKNOWN)
+            current.tenantId == account.tenantId, MfaErrorCode.OUTCOME_UNKNOWN)
         commit(state.copy(accounts = state.accounts.map {
-            if (it.id == account.id) it.copy(previousToken = it.token, token = operation.token) else it
+            if (it.id == account.id) it.copy(previousToken = it.token, token = operation.token, tokenUpdateEndpoint = null) else it
         }, blockedTokenUpdates = state.blockedTokenUpdates - account.id))
     }
 
@@ -388,7 +408,7 @@ internal class MfaEngine(
         return if (approve) MfaDecision.APPROVED else MfaDecision.DENIED
     }
 
-    private suspend fun awaitValidation(operation: Pending): Pair<MfaXml, URI> =
+    private suspend fun awaitValidation(operation: Pending): Validation =
         withTimeoutOrNull(validationTimeoutMillis) { operation.result.await() }
             ?: fail(MfaErrorCode.VALIDATION_TIMEOUT)
 
@@ -438,8 +458,10 @@ internal class MfaEngine(
         var startConfirmed: Boolean = false,
         var completionConfirmed: Boolean = false,
         var attempted: Boolean = false,
-        val result: CompletableDeferred<Pair<MfaXml, URI>> = CompletableDeferred()
+        val result: CompletableDeferred<Validation> = CompletableDeferred()
     )
+
+    private class Validation(val response: MfaXml, val endpoint: URI, val tenantId: String?)
 
     private data class Session(
         val publicValue: MfaAuthSession,

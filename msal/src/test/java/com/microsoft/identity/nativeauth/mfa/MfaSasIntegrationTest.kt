@@ -181,11 +181,24 @@ class MfaSasIntegrationTest {
         manager.updatePushRegistration(TOKEN)
         val enrollment = async { manager.registerAuthMethod(registration()) }
         fixture.await("ActivateNew")
-        manager.handlePushNotification(validation())
+        manager.handlePushNotification(validation() - "tenantId")
         assertFalse(enrollment.isCompleted)
         assertTrue(manager.registeredAuthMethods().isEmpty())
         release.complete(Unit)
         assertEquals(account().display(), withTimeout(5_000) { enrollment.await() })
+    }
+
+    @Test
+    fun `conflicting notification tenant cannot confirm even with matching username`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager()
+        manager.updatePushRegistration(TOKEN)
+        val enrollment = async { runCatching { manager.registerAuthMethod(registration()) } }
+        fixture.await("ActivateNew")
+        manager.handlePushNotification(validation() + ("tenantId" to "different-tenant"))
+        assertTrue(enrollment.await().exceptionOrNull() is MfaSdkException)
+        assertFalse("ConfirmActivation" in operations(fixture))
+        assertTrue(manager.registeredAuthMethods().isEmpty())
     }
 
     @Test
@@ -528,6 +541,58 @@ class MfaSasIntegrationTest {
         val count = fixture.requests.size
         assertTrue(error { fixture.manager(store).updatePushRegistration(NEW_TOKEN) }.isGeneralError())
         assertEquals(count, fixture.requests.size)
+    }
+
+    @Test
+    fun `later call updates distinguishable accounts without replaying an uncertain start`() = runBlocking {
+        val start = "phoneAppStartDeviceTokenChangeV2Request"
+        val complete = "phoneAppCompleteDeviceTokenChangeV2Request"
+        for (restart in listOf(false, true)) {
+            val fixture = MfaTestFixture()
+            val first = account()
+            val ambiguous = account("same-route")
+            val otherHost = "other.$HOST"
+            val second = account("untouched").let {
+                if (restart) it.copy(endpoint = "https://$otherHost/pad") else it.copy(tenantId = "other-tenant")
+            }
+            val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, ambiguous, second)))
+            val manager = fixture.manager(store)
+            fixture.intercept = { op, _ -> if (op == start) MfaWireResponse(503, byteArrayOf()) else null }
+            assertTrue(error { manager.updatePushRegistration(NEW_TOKEN) }.isGeneralError())
+            assertEquals(listOf(start), operations(fixture))
+            fixture.await(start)
+            if (restart) {
+                // A later polling response changed A's live route; its outstanding push still uses the old one.
+                store.state = store.state.copy(accounts = store.state.accounts.map {
+                    if (it.id == first.id) it.copy(endpoint = second.endpoint) else it
+                })
+            }
+            val retry = if (restart) fixture.manager(store) else manager
+            fixture.intercept = { _, _ -> null }
+            fixture.fetchedAccount = second
+            val result = async { runCatching { retry.updatePushRegistration(NEW_TOKEN) } }
+            fixture.await(start)
+            assertTrue(error { retry.handlePushNotification(validation(true)) }.isGeneralError())
+            retry.handlePushNotification(validation(true) + mapOf(
+                "tenantId" to second.tenantId, "url" to second.endpoint))
+            assertTrue(result.await().exceptionOrNull() is MfaSdkException)
+            assertEquals(listOf(TOKEN, TOKEN, NEW_TOKEN), store.state.accounts.map { it.token })
+            assertEquals(setOf(first.id), store.state.blockedTokenUpdates)
+            assertTrue(error { retry.updatePushRegistration(NEW_TOKEN) }.isGeneralError())
+            assertEquals(listOf(start, start, complete), operations(fixture))
+        }
+    }
+
+    @Test
+    fun `legacy guard with unknown start host cannot be disambiguated by current host`() = runBlocking {
+        val first = account()
+        val second = account("other-method").copy(endpoint = "https://other.$HOST/pad")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, second),
+            blockedTokenUpdates = setOf(first.id)))
+        val fixture = MfaTestFixture()
+        assertTrue(error { fixture.manager(store).updatePushRegistration(NEW_TOKEN) }.isGeneralError())
+        assertTrue(fixture.requests.isEmpty())
+        assertEquals(setOf(first.id), store.state.blockedTokenUpdates)
     }
 
     @Test

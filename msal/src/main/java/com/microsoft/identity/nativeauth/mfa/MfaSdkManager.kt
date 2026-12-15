@@ -50,8 +50,10 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Success requires validation and local persistence for every affected account. Failure stops
      * remaining work without rolling back completed accounts; the latest token may already be stored.
      * Uncertain submitted updates require service-defined recovery, not automatic replay or a promise
-     * of resumability after process restart. Supplying the old token does not resolve an uncertain
-     * update. A validation handler already in flight can persist a confirmed update after its
+     * of resumability after process restart. Later calls can still update untouched accounts whose
+     * validation pushes are distinguishable, but cannot report success while any update is unresolved.
+     * Supplying the old token does not resolve an uncertain update.
+     * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
@@ -67,8 +69,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      *
      * First await [updatePushRegistration]. Validates and normalizes the activation
      * input; begins activation and processes validation pushes concurrently through
-     * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account,
-     * then confirm with the service and persist locally before returning display metadata.
+     * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
+     * the notification tenant ID (if supplied), then confirm with the service and persist locally
+     * before returning display metadata.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost
      * confirmation responses and local-save failures may leave an activated remote method.

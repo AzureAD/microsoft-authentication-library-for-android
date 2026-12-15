@@ -33,7 +33,8 @@ internal data class MfaStoredState(
         @SerializedName("groupKey") val groupKey: String = "",
         @SerializedName("replicationScope") val replicationScope: String = "",
         @SerializedName("routingHint") val routingHint: String = "",
-        @SerializedName("countryCode") val countryCode: String = ""
+        @SerializedName("countryCode") val countryCode: String = "",
+        @SerializedName("tokenUpdateEndpoint") val tokenUpdateEndpoint: String? = null
     ) {
         override fun toString(): String = "MfaStoredState.Account(<redacted>)"
         fun display() = MfaRegistrationResult(id, name, username)
@@ -58,6 +59,10 @@ internal data class MfaStoredState(
                 it.token.length <= 4096 && it.previousToken.length <= 4096,
                 MfaErrorCode.STORAGE_FAILURE)
             MfaEndpointPolicy.service(it.endpoint)
+            it.tokenUpdateEndpoint?.let { endpoint ->
+                requireMfa(it.id in blockedTokenUpdates, MfaErrorCode.STORAGE_FAILURE)
+                MfaEndpointPolicy.service(endpoint)
+            }
             MfaProof.validation(it.secret, 0)
         }
     }
