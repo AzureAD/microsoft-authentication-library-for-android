@@ -14,7 +14,6 @@ import com.microsoft.identity.labapi.utilities.constants.UserType;
 import com.microsoft.identity.labapi.utilities.exception.LabApiException;
 
 import org.junit.Assert;
-import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TestRule;
@@ -53,7 +52,6 @@ public class GuestAccountAcquireTokenNetworkTests extends AcquireTokenAbstractTe
     }
 
     @Test // test that we can use mrrt to get a token silently for guest accounts
-    @Ignore("Disabled until lab guest accounts satisfy MFA enrollment requirements (AADSTS50079).")
     public void testGetTokenSilentlyForGuestTenantSuccess() throws LabApiException {
         final String authorityPrefix = "https://login.microsoftonline.com/";
 
@@ -81,7 +79,6 @@ public class GuestAccountAcquireTokenNetworkTests extends AcquireTokenAbstractTe
     }
 
     @Test
-    @Ignore("Disabled until lab guest accounts satisfy MFA enrollment requirements (AADSTS50079).")
     public void testGuestSignInDirectlyIntoGuestTenantSuccess() throws LabApiException {
         final String authorityPrefix = "https://login.microsoftonline.com/";
 
