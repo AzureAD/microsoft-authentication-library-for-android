@@ -66,10 +66,11 @@ internal class MfaTestFixture : MfaTransport {
                     params.required("DeviceName")
                     params.required("Version")
                     assertTrue(params.required("OathCounter").toLong() >= 0)
-                    listOf(MfaXml("ActivateNewResult", "true"), MfaXml("activationInfo", children = listOf(
+                    listOf(MfaXml("ActivateNewResult", "true"), MfaXml("activationInfo", children = listOfNotNull(
                         MfaXml("Username", account.username), MfaXml("OathTokenSecretKey", account.secret),
                         MfaXml("ConfirmationCode", "synthetic-confirmation"), MfaXml("TenantId", account.tenantId),
-                        MfaXml("AzureObjectId", account.objectId)
+                        MfaXml("AzureObjectId", account.objectId),
+                        account.replicationScope.takeIf { it.isNotEmpty() }?.let { MfaXml("ReplicationScope", it) }
                     )))
                 }
                 "ConfirmActivation" -> {
@@ -80,6 +81,9 @@ internal class MfaTestFixture : MfaTransport {
             })
         }
         val tag = operation.replaceFirstChar { it.lowercaseChar() }
+        val component = xml.child("header").child("source").child("component")
+        assertEquals("pfsvc", component.attributes["type"])
+        assertTrue("Unexpected component role", "role" !in component.attributes)
         assertEquals("0", xml.child("request").attributes["async"])
         assertEquals(if (tag.endsWith("Request")) tag else tag + "Request", fields.name)
         return phone(operation, when (operation) {

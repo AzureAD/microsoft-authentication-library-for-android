@@ -129,7 +129,7 @@ internal class MfaServiceClient(
         val tag = operation.replaceFirstChar { it.lowercaseChar() }
         val body = MfaXml("pfpMessage", attributes = mapOf("version" to "1.6"), children = listOf(
             MfaXml("header", children = listOf(MfaXml("source", children = listOf(
-                MfaXml("component", attributes = mapOf("type" to "pfsvc", "role" to "master"),
+                MfaXml("component", attributes = mapOf("type" to "pfsvc"),
                     children = listOf(MfaXml("host", attributes = mapOf(
                         "ip" to "", "hostname" to "", "serverId" to ""))))
             )))),

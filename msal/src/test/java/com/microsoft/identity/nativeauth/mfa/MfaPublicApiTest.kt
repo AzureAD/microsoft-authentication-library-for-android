@@ -123,6 +123,7 @@ class MfaPublicApiTest {
             MfaErrorType.REGISTRATION_NOT_FOUND to MfaSdkException::isRegistrationNotFound,
             MfaErrorType.INVALID_CHALLENGE to MfaSdkException::isInvalidChallenge,
             MfaErrorType.INVALID_CODE to MfaSdkException::isInvalidCode,
+            MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT to MfaSdkException::isUserSignedInWithMismatchedAccount,
             MfaErrorType.GENERAL_ERROR to MfaSdkException::isGeneralError
         )
 

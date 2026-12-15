@@ -128,6 +128,7 @@ internal class MfaEngine(
             val confirmation = info.required("ConfirmationCode")
             val tenant = info.required("TenantId")
             val objectId = info.required("AzureObjectId")
+            val replicationScope = info.optional("ReplicationScope").orEmpty()
             val validation = awaitValidation(operation)
             // No service-defined group-key-to-activation binding is established for this client.
             val validationUsername = validation.response.required("username")
@@ -139,7 +140,7 @@ internal class MfaEngine(
                 listOf(MfaXml("confirmationCode", confirmation)))
             val account = MfaStoredState.Account(confirmed.required("phoneAppDetailId"),
                 name, username, secret, tenant, objectId, validation.endpoint.toString(), operation.token, dos,
-                groupKey = validation.response.optional("groupKey").orEmpty())
+                groupKey = validation.response.optional("groupKey").orEmpty(), replicationScope = replicationScope)
             withContext(NonCancellable) {
                 mutex.withLock {
                     requireMfa(pending === operation)
@@ -335,7 +336,9 @@ internal class MfaEngine(
             required("phoneAppDetailId") == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
         requireMfa(info.attributes["mode"] == "standard", MfaErrorCode.UNSUPPORTED_POLICY)
         for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")) {
-            requireMfa(optional(flag)?.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
+            val value = optional(flag)
+            if (flag == "pinChangeRequired" && value == null) continue
+            requireMfa(value?.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
                 MfaErrorCode.UNSUPPORTED_POLICY)
         }
         requireMfa(field("adminPolicies")?.let { it.text.isEmpty() && it.children.isEmpty() } != false,

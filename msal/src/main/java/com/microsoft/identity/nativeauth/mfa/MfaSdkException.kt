@@ -52,6 +52,13 @@ class MfaSdkException private constructor(
     fun isInvalidCode(): Boolean = type == MfaErrorType.INVALID_CODE
 
     /**
+     * The SDK detected that a successful token-provider result belongs to a different account.
+     * Ask the user to sign in with the account for the requested registration. Provider failures
+     * and internal account-association failures do not qualify.
+     */
+    fun isUserSignedInWithMismatchedAccount(): Boolean = type == MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT
+
+    /**
      * No supported application recovery is established. End the operation and record safe diagnostics.
      * Includes protocol, storage, configuration, busy/partial-write and uncertain-outcome failures,
      * unclassified service errors and internal notification/account-association failures.
@@ -74,5 +81,6 @@ internal enum class MfaErrorType {
     REGISTRATION_NOT_FOUND,
     INVALID_CHALLENGE,
     INVALID_CODE,
-    GENERAL_ERROR
+    GENERAL_ERROR,
+    USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT
 }

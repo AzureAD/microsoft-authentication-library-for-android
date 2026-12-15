@@ -5,6 +5,7 @@ vNext
 - [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process.
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps.
 - [PATCH] Require complete SAS number-matching challenges before creating sessions or submitting decisions.
+- [PATCH] Update experimental MFA requests and accept challenges that omit the legacy PIN-change flag. Preserve enrollment routing for token rotation and add the `isUserSignedInWithMismatchedAccount()` error classifier.
 - [PATCH] Disable failing MSAL E2E tests. (AB#3835047) (#2658).
 
 Version 8.7.1

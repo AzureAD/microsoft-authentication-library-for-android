@@ -170,6 +170,30 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `first rotation after enrollment uses activation replication scope if supplied`() = runBlocking {
+        for (scope in listOf("", "synthetic-scope")) {
+            val fixture = MfaTestFixture()
+            fixture.activationAccount = account().copy(replicationScope = scope)
+            val store = MemoryMfaStore()
+            val manager = fixture.manager(store)
+            manager.updatePushRegistration(TOKEN)
+            val enrollment = async { manager.registerAuthMethod(registration()) }
+            fixture.await("ActivateNew")
+            manager.handlePushNotification(validation())
+            enrollment.await()
+
+            val reopened = fixture.manager(store)
+            val rotation = async { reopened.updatePushRegistration(NEW_TOKEN) }
+            fixture.await("phoneAppStartDeviceTokenChangeV2Request")
+            val start = fixture.requests.last()
+            assertEquals("phoneAppStartDeviceTokenChangeV2Request", start.headers["x-ms-mac-action"])
+            assertEquals(scope, start.headers["x-ms-client-replication-scope"])
+            reopened.handlePushNotification(validation(rotation = true))
+            rotation.await()
+        }
+    }
+
+    @Test
     fun `early validation executes while activation response is outstanding`() = runBlocking {
         val fixture = MfaTestFixture()
         val release = CompletableDeferred<Unit>()
@@ -429,8 +453,8 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `missing empty or affirmative policy flags never authorize sessions or decisions`() = runBlocking {
-        for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")) {
+    fun `missing empty or affirmative required policy flags never authorize sessions or decisions`() = runBlocking {
+        for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired")) {
             for (value in listOf(null, "", "yes")) {
                 val fixture = MfaTestFixture()
                 val store = registeredStore()
@@ -446,6 +470,45 @@ class MfaSasIntegrationTest {
                     it in setOf("PhoneAppPinValidation", "PhoneAppAuthenticationResult")
                 })
             }
+        }
+    }
+
+    @Test
+    fun `absent or explicitly false PIN change flag permits number matching`() = runBlocking {
+        for (value in listOf(null, "No", "FALSE", "0")) {
+            val fixture = MfaTestFixture()
+            fixture.responseFields = { op, fields ->
+                if (op == "PhoneAppAuthentication") fields.filterNot { it.name == "pinChangeRequired" } +
+                    listOfNotNull(value?.let { MfaXml("pinChangeRequired", it) }) else fields
+            }
+            val manager = fixture.manager(registeredStore())
+            val session = manager.handlePushNotification(auth()).single()
+            assertTrue(session.requiresNumberMatching)
+            assertEquals(MfaDecision.APPROVED, manager.respond(session, MfaAction.Approve("42")))
+        }
+    }
+
+    @Test
+    fun `present unsupported or malformed PIN change flag blocks retrieval and decision refresh`() = runBlocking {
+        val flag = "pinChangeRequired"
+        val invalidFields = listOf(
+            listOf(MfaXml(flag, "true")), listOf(MfaXml(flag, "yes")), listOf(MfaXml(flag, "1")),
+            listOf(MfaXml(flag, "")), listOf(MfaXml(flag, "unknown")),
+            listOf(MfaXml(flag, children = listOf(MfaXml("value", "false")))),
+            listOf(MfaXml(flag, "false"), MfaXml(flag, "false"))
+        )
+        for (replacement in invalidFields) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val session = manager.handlePushNotification(auth()).single()
+            fixture.responseFields = { op, fields ->
+                if (op == "PhoneAppAuthentication") fields.filterNot { it.name == flag } + replacement else fields
+            }
+            assertTrue(error { fixture.manager(store).handlePushNotification(auth()) }.isGeneralError())
+            assertTrue(error { manager.respond(session, MfaAction.Deny) }.isGeneralError())
+            assertTrue(store.state.submitted.isEmpty())
+            assertFalse(operations(fixture).contains("PhoneAppAuthenticationResult"))
         }
     }
 
