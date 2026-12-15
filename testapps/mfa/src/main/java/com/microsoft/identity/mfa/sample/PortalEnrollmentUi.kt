@@ -6,9 +6,6 @@ import android.view.View
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import com.microsoft.identity.mfa.MfaEnrollmentHandoff
-import com.microsoft.identity.mfa.MfaHandoffPhase
-import com.microsoft.identity.mfa.MfaHandoffState
 
 /** Customer-owned UX only. Hiding it never cancels submitted coordinator work or its WebView. */
 internal class PortalEnrollmentUi(
@@ -50,7 +47,7 @@ internal class PortalEnrollmentUi(
                         dispose()
                     }
                     ui.setCanceledOnTouchOutside(false)
-                    ui.show()
+                    ui.showSecurely()
                     ui.getButton(AlertDialog.BUTTON_POSITIVE).apply {
                         this.id = R.id.portalConfirm
                         setOnClickListener {

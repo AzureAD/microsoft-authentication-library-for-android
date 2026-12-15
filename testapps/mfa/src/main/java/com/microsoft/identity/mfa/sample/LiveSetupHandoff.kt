@@ -3,7 +3,7 @@
 package com.microsoft.identity.mfa.sample
 
 import android.os.SystemClock
-import com.microsoft.identity.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job

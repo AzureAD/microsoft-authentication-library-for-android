@@ -14,10 +14,6 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import com.microsoft.identity.mfa.MfaEnrollmentHandoff
-import com.microsoft.identity.mfa.MfaHandoffDeepLinkAdapter
-import com.microsoft.identity.mfa.MfaHandoffDisposition
-import com.microsoft.identity.mfa.MfaHandoffReceipt
 import org.json.JSONObject
 import java.net.URI
 
@@ -101,7 +97,7 @@ internal class RealPortalPage(
                     true
                 } else false
             }
-            dialog.show()
+            dialog.showSecurely()
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL).apply {
                 id = R.id.portalReviewSignIn
                 setOnClickListener { onReviewSignIn() }
@@ -110,9 +106,6 @@ internal class RealPortalPage(
             dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             webView.loadUrl("https://entra.microsoft.com")
         } catch (error: RuntimeException) {
-            dispose()
-            throw error
-        } catch (error: com.microsoft.identity.mfa.MfaSdkException) {
             dispose()
             throw error
         }

@@ -3,12 +3,9 @@
 package com.microsoft.identity.mfa.sample
 
 import android.app.Application
-import com.microsoft.identity.mfa.MfaAuthSession
-import com.microsoft.identity.mfa.MfaEnrollmentHandoff
-import com.microsoft.identity.mfa.MfaHandoffIntentAdapter
-import com.microsoft.identity.mfa.MfaSdkException
-import com.microsoft.identity.mfa.poc.MfaPocDiagnostics
-import com.microsoft.identity.mfa.poc.MfaPocDiagnostics.Event
+import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationResult
+import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,10 +13,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.withTimeoutOrNull
 
-/** Owns the single sample SDK instance and bounded, process-lifetime callback work. */
+/** Owns the default-process SDK instance and separates validation delivery from foreground operations. */
 class MfaSampleApplication : Application() {
     internal lateinit var environment: SampleMfaEnvironment
         private set
@@ -33,15 +28,19 @@ class MfaSampleApplication : Application() {
         private set
     internal lateinit var portalIntentAdapter: MfaHandoffIntentAdapter
         private set
-    private val callbackSlots = Semaphore(8)
     private val mutableSessions = MutableStateFlow<List<MfaAuthSession>>(emptyList())
+    private val mutableAccounts = MutableStateFlow<List<MfaRegistrationResult>?>(null)
+    internal val accounts: StateFlow<List<MfaRegistrationResult>?> = mutableAccounts
+    internal var tappedGuid: String? = null
+        private set
     private val mutableNotice = MutableStateFlow("STARTING")
+    internal val delivery = MutableStateFlow("No delivery observed")
+    internal val tap = MutableStateFlow("No notification opened")
     internal val sessions: StateFlow<List<MfaAuthSession>> = mutableSessions
     internal val notice: StateFlow<String> = mutableNotice
 
     override fun onCreate() {
         super.onCreate()
-        MfaPocDiagnostics.enable()
         handoff = LiveSetupHandoff(operationScope, packageName)
         environment = EnvironmentFactory.create(this)
         portalHandoff = MfaEnrollmentHandoff(environment.manager, operationScope)
@@ -55,40 +54,59 @@ class MfaSampleApplication : Application() {
     }
 
     internal fun forwardToken(token: String) = callback {
-        // Even identical callbacks reach the SDK: idempotence belongs to the SDK.
-        environment.manager.updatePushRegistration(token)
-        report("PUSH_TOKEN_ACCEPTED")
+        environment.newToken(token)
     }
 
-    internal fun dispatchPush(payload: Map<String, String>) {
-        MfaPocDiagnostics.event(Event.PUSH_DISPATCH)
-        if (payload.isEmpty()) {
-            MfaPocDiagnostics.event(Event.PUSH_EMPTY)
-            return
-        }
-        if (payload.size > 64 || payload.any { it.key.length > 128 || it.value.length > 4096 } ||
-            payload.entries.sumOf { it.key.length + it.value.length } > 16384
-        ) {
-            MfaPocDiagnostics.event(Event.PUSH_INVALID)
-            report("INVALID_NOTIFICATION")
-            return
-        }
+    internal fun dispatchPush(payload: Map<String, String>, tapped: Boolean = false) {
         val snapshot = payload.toMap()
         callback {
-            val received = environment.manager.handlePushNotification(snapshot)
+            if (tapped) {
+                mutableSessions.value = mutableSessions.value.filterNot { it.notificationData == snapshot }
+            }
+            val status = if (tapped) tap else delivery
+            status.value = if (tapped) "CHECKING_TAPPED_REQUEST" else "PROCESSING_DELIVERY"
+            val received = try {
+                environment.manager.handlePushNotification(snapshot)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                status.value = (error as? MfaSdkException)?.category()?.name ?: "CHECK_FAILED"
+                throw error
+            }
+            if (tapped) tappedGuid = received.singleOrNull()?.guid
             mergeSessions(received)
-            MfaPocDiagnostics.event(Event.PUSH_COMPLETE)
-            report("PUSH_PROCESSED")
-            if (received.isNotEmpty()) environment.notifyPending()
+            status.value = if (tapped) "TAP_PROCESSED (${received.size})" else "DELIVERY_PROCESSED (${received.size})"
+            if (!tapped) received.forEach(environment::notifyPending)
         }
     }
 
-    internal fun mergeSessions(incoming: List<MfaAuthSession>) {
-        mutableSessions.value = (mutableSessions.value + incoming)
-            .distinctBy { it.guid }.takeLast(32)
+    private fun mergeSessions(incoming: List<MfaAuthSession>) {
+        mutableSessions.value = (incoming + mutableSessions.value).distinctBy { it.guid }
+            .sortedByDescending { it.guid == tappedGuid }.take(32)
+    }
+
+    internal suspend fun readAccounts() {
+        try {
+            mutableAccounts.value = environment.manager.registeredAuthMethods()
+        } catch (error: Exception) {
+            mutableAccounts.value = null
+            throw error
+        }
+    }
+
+    internal suspend fun pullSessions() {
+        val before = sessions.value
+        val result = try {
+            environment.manager.pullPendingNotifications()
+        } finally {
+            // An unverified cached row must not remain actionable after a failed pull.
+            mutableSessions.value = mutableSessions.value.filterNot { it in before }
+        }
+        mergeSessions(result)
     }
 
     internal fun removeSession(session: MfaAuthSession) {
+        if (tappedGuid == session.guid) tappedGuid = null
         mutableSessions.value = mutableSessions.value.filterNot { it.guid == session.guid }
     }
 
@@ -97,34 +115,19 @@ class MfaSampleApplication : Application() {
     }
 
     internal fun reportFailure(error: Exception) {
-        MfaPocDiagnostics.failure(error)
         if (error is CancellationException) throw error
         // Never expose exception messages, payloads, service text, tokens or activation material.
-        report(if (error is MfaSdkException) error.code.name else "SAMPLE_OPERATION_FAILED")
+        report(if (error is MfaSdkException) error.category().name else "SAMPLE_OPERATION_FAILED")
     }
 
     private fun callback(block: suspend () -> Unit) {
-        if (!callbackSlots.tryAcquire()) {
-            MfaPocDiagnostics.event(Event.CALLBACK_BUSY)
-            report("CALLBACK_BUSY_RETRY_SETUP_OR_REFRESH")
-            return
-        }
         callbackScope.launch {
             try {
-                val completed = withTimeoutOrNull(30_000) {
-                    block()
-                    true
-                }
-                if (completed == null) {
-                    MfaPocDiagnostics.event(Event.CALLBACK_TIMEOUT)
-                    report("CALLBACK_TIMEOUT_RETRY_SETUP_OR_REFRESH")
-                }
+                block()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 reportFailure(error)
-            } finally {
-                callbackSlots.release()
             }
         }
     }

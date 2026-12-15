@@ -90,7 +90,7 @@ internal class EmbeddedSetupPage(
             release()
             onClose()
         }
-        dialog.show()
+        dialog.showSecurely()
         dialog.window?.setLayout(
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
             android.view.ViewGroup.LayoutParams.MATCH_PARENT

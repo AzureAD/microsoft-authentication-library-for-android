@@ -5,17 +5,10 @@ package com.microsoft.identity.mfa.sample
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.microsoft.identity.mfa.MfaAuthSession
-import com.microsoft.identity.mfa.MfaDecision
-import com.microsoft.identity.mfa.MfaEnrollmentStage
-import com.microsoft.identity.mfa.MfaHandoffDisposition
-import com.microsoft.identity.mfa.MfaHandoffPhase
-import com.microsoft.identity.mfa.MfaHandoffReceipt
-import com.microsoft.identity.mfa.MfaRegistrationParameters
-import com.microsoft.identity.mfa.MfaRegistrationResult
-import com.microsoft.identity.mfa.MfaSdkException
-import com.microsoft.identity.mfa.poc.MfaPocDiagnostics
-import com.microsoft.identity.mfa.poc.MfaPocDiagnostics.Event
+import com.microsoft.identity.nativeauth.mfa.MfaAction
+import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,35 +19,29 @@ import kotlinx.coroutines.launch
 class MfaSampleViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as MfaSampleApplication
     internal val environment = app.environment
-    internal val status = environment.manager.status
     internal val sessions = app.sessions
     internal val notice = app.notice
+    internal val delivery: StateFlow<String> = app.delivery
+    internal val tap: StateFlow<String> = app.tap
     internal val handoff = app.handoff
     internal val portalHandoff = app.portalHandoff
     internal val portalIntentAdapter = app.portalIntentAdapter
     private val mutablePageToOpen = MutableStateFlow<SetupLocation?>(null)
     internal val pageToOpen: StateFlow<SetupLocation?> = mutablePageToOpen
     internal var embeddedPageOpen = false
-    private val mutableAccounts = MutableStateFlow<List<MfaRegistrationResult>>(emptyList())
-    internal val accounts: StateFlow<List<MfaRegistrationResult>> = mutableAccounts
+    internal val accounts = app.accounts
+    internal fun wasTapped(session: MfaAuthSession) = app.tappedGuid == session.guid
     private val mutableBusy = app.operationBusy
     internal val busy: StateFlow<Boolean> = mutableBusy
 
     init {
         viewModelScope.launch {
-            try {
-                mutableAccounts.value = environment.manager.registeredAuthMethods()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                app.reportFailure(error)
-            }
-        }
-        viewModelScope.launch {
-            status.collect {
-                if (it.enrollmentStage == MfaEnrollmentStage.REGISTERED) {
+            var first = true
+            portalHandoff.state.collect {
+                if (first || it.phase == MfaHandoffPhase.SUCCEEDED) {
+                    first = false
                     try {
-                        mutableAccounts.value = environment.manager.registeredAuthMethods()
+                        app.readAccounts()
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -65,17 +52,14 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun pushRegistrationReady(): Boolean = !busy.value &&
-        environment.setup.value == SampleSetup.TOKEN_ACQUIRED &&
-        status.value.tokenReady && !status.value.tokenChangeBlocked
+    private fun pushRegistrationReady(): Boolean = !busy.value && environment.setup.value.ready
 
     internal fun registrationReady(): Boolean = pushRegistrationReady() &&
         portalHandoff.state.value.phase !in setOf(
             MfaHandoffPhase.AWAITING_CONFIRMATION, MfaHandoffPhase.SUBMITTING)
 
     internal fun portalRegistrationReady(): Boolean = pushRegistrationReady() &&
-        handoff.requests.canPrepare() &&
-        status.value.enrollmentStage in listOf(MfaEnrollmentStage.IDLE, MfaEnrollmentStage.REGISTERED)
+        handoff.requests.canPrepare() && portalHandoff.state.value.phase != MfaHandoffPhase.SUBMITTING
 
     internal fun confirmPortal(id: String) {
         if (!portalRegistrationReady()) {
@@ -93,8 +77,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun portalUnavailable(error: Exception) = app.reportFailure(error)
 
-    internal fun pageRegistrationReady(): Boolean = registrationReady() &&
-        status.value.enrollmentStage in listOf(MfaEnrollmentStage.IDLE, MfaEnrollmentStage.REGISTERED)
+    internal fun pageRegistrationReady(): Boolean = registrationReady()
 
     internal fun register(input: MfaRegistrationParameters) {
         if (!registrationReady() || !handoff.requests.canPrepare()) {
@@ -105,18 +88,16 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private suspend fun enroll(input: MfaRegistrationParameters, requestId: String? = null) {
-        MfaPocDiagnostics.event(Event.REGISTER_START)
         try {
+            app.report("REGISTERING")
             environment.manager.registerAuthMethod(input)
             // Only this invocation's return confirms this request, never a restored SDK status.
             requestId?.let { handoff.requests.complete(it, true) }
-            mutableAccounts.value = environment.manager.registeredAuthMethods()
+            app.readAccounts()
             app.report("REGISTERED")
         } catch (error: Exception) {
             requestId?.let { handoff.requests.complete(it, false) }
             throw error
-        } finally {
-            MfaPocDiagnostics.event(Event.REGISTER_END)
         }
     }
 
@@ -162,23 +143,27 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     internal fun reportInvalidPage() = app.report("PAGE_REQUEST_INVALID_EXPIRED_OR_ALREADY_USED")
 
     internal fun refresh() = operation {
-        mutableAccounts.value = environment.manager.registeredAuthMethods()
-        app.mergeSessions(environment.manager.pullPendingNotifications())
-        app.report("REFRESH_COMPLETE")
+        app.readAccounts()
+        app.pullSessions()
+        app.report("PULL_COMPLETE")
     }
 
     internal fun decide(session: MfaAuthSession, approve: Boolean, number: String) = operation {
-        val decision = try {
-            if (approve) environment.manager.approve(session, number)
-            else environment.manager.deny(session)
+        if (sessions.value.none { it === session }) return@operation
+        try {
+            val action = if (approve) MfaAction.Approve(number.takeIf { session.requiresNumberMatching })
+                else MfaAction.Deny
+            val decision = environment.manager.respond(session, action)
+            app.removeSession(session)
+            app.report(decision.name)
         } catch (error: MfaSdkException) {
-            if (error.code.name == "OUTCOME_UNKNOWN" || error.code.name == "INVALID_SESSION") {
-                app.removeSession(session)
-            }
+            if (!error.isInvalidCode()) app.removeSession(session)
+            if (error.isRegistrationNotFound()) app.readAccounts()
+            throw error
+        } catch (error: Exception) {
+            app.removeSession(session)
             throw error
         }
-        app.removeSession(session)
-        app.report(if (decision == MfaDecision.APPROVED) "APPROVED" else "DENIED")
     }
 
     internal fun retrySetup() = app.retrySetup()

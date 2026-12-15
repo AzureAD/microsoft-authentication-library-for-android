@@ -2,11 +2,15 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.mfa.sample
 
-import com.microsoft.identity.mfa.MfaSdkManager
+import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
+import com.microsoft.identity.nativeauth.mfa.MfaSdkManager
 import kotlinx.coroutines.flow.StateFlow
 
 internal enum class SampleSetup {
-    STARTING, FIREBASE_SETUP_REQUIRED, ACQUIRING_TOKEN, TOKEN_ACQUIRED, TOKEN_ACQUISITION_FAILED
+    STARTING, FIREBASE_SETUP_REQUIRED, ACQUIRING_TOKEN, TOKEN_ACQUIRED, CHANGED_TOKEN_ACQUIRED,
+    TOKEN_ACQUISITION_FAILED, UPDATE_COMPLETE, CHANGED_TOKEN_UPDATE_COMPLETE, UPDATE_UNCERTAIN;
+
+    val ready: Boolean get() = this == UPDATE_COMPLETE || this == CHANGED_TOKEN_UPDATE_COMPLETE
 }
 
 internal interface SampleMfaEnvironment {
@@ -14,6 +18,7 @@ internal interface SampleMfaEnvironment {
     val modeLabel: String
     val setup: StateFlow<SampleSetup>
     suspend fun initialize()
+    suspend fun newToken(token: String)
     fun prepareNotifications()
-    fun notifyPending()
+    fun notifyPending(session: MfaAuthSession)
 }

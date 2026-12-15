@@ -10,10 +10,10 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.net.Uri
-import android.text.InputFilter
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -26,20 +26,23 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.microsoft.identity.mfa.MfaAuthSession
-import com.microsoft.identity.mfa.MfaApprovalBlockReason
-import com.microsoft.identity.mfa.MfaRegistrationParameters
-import com.microsoft.identity.mfa.MfaHandoffDisposition
-import com.microsoft.identity.mfa.MfaSdkException
+import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import com.microsoft.identity.mfa.sample.databinding.ActivityMainBinding
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+
+internal fun AlertDialog.showSecurely() {
+    window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    show()
+}
 
 /** Single-screen, foreground-only enrollment and explicit user decision sample. */
 class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var model: MfaSampleViewModel
-    private val decisionButtons = mutableListOf<Pair<Button, Boolean>>()
+    private val decisionButtons = mutableListOf<Button>()
     private var lastSessions: List<MfaAuthSession>? = null
     private var embeddedPage: EmbeddedSetupPage? = null
     private var confirmation: AlertDialog? = null
@@ -51,6 +54,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         binding.root.setOnApplyWindowInsetsListener { view, insets ->
@@ -126,15 +130,6 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    model.status.collect { status ->
-                        binding.sdkStatus.text = "Enrollment: ${status.enrollmentStage.name}\n" +
-                            "Token ready: ${status.tokenReady}"
-                        binding.rotationStatus.visibility =
-                            if (status.tokenChangeBlocked) View.VISIBLE else View.GONE
-                        updateButtons()
-                    }
-                }
-                launch {
                     model.environment.setup.collect { setup ->
                         binding.setupStatus.text = if (setup == SampleSetup.FIREBASE_SETUP_REQUIRED)
                             getString(R.string.setup_required) else "Push setup: ${setup.name}"
@@ -149,11 +144,16 @@ class MainActivity : AppCompatActivity() {
                 }
                 launch {
                     model.accounts.collect { accounts ->
-                        binding.accounts.text = if (accounts.isEmpty()) getString(R.string.no_accounts)
-                        else accounts.joinToString("\n") { it.accountName.take(160) }
+                        binding.accounts.text = when {
+                            accounts == null -> getString(R.string.accounts_unavailable)
+                            accounts.isEmpty() -> getString(R.string.no_accounts)
+                            else -> accounts.joinToString("\n") { "${it.accountName.take(160)} · ${it.username.take(160)}" }
+                        }
                     }
                 }
                 launch { model.sessions.collect { renderSessions(it) } }
+                launch { model.delivery.collect { binding.deliveryStatus.text = getString(R.string.delivery_status, it) } }
+                launch { model.tap.collect { binding.tapStatus.text = getString(R.string.tap_status, it) } }
                 launch { model.busy.collect { updateButtons() } }
                 launch {
                     model.pageToOpen.collect { location ->
@@ -196,7 +196,10 @@ class MainActivity : AppCompatActivity() {
         binding.openEntraWebView.isEnabled = portalPage == null && embeddedPage == null
         binding.showPortalStatus.isEnabled = model.portalHandoff.state.value.requestId != null
         binding.refresh.isEnabled = available
-        decisionButtons.forEach { (button, supported) -> button.isEnabled = available && supported }
+        binding.retrySetup.isEnabled = available && model.environment.setup.value in setOf(
+            SampleSetup.FIREBASE_SETUP_REQUIRED, SampleSetup.TOKEN_ACQUISITION_FAILED,
+            SampleSetup.UPDATE_COMPLETE, SampleSetup.CHANGED_TOKEN_UPDATE_COMPLETE)
+        decisionButtons.forEach { it.isEnabled = available }
     }
 
     private fun renderSessions(sessions: List<MfaAuthSession>) {
@@ -214,21 +217,16 @@ class MainActivity : AppCompatActivity() {
                 isSaveEnabled = false
             }
             row.addView(TextView(this).apply {
-                text = "${session.accountName.take(160)}\n${session.username.take(160)}"
+                val account = model.accounts.value?.singleOrNull { it.registrationId == session.registrationId }
+                val selected = if (model.wasTapped(session)) getString(R.string.tapped_request) + "\n" else ""
+                text = "$selected${(account?.accountName ?: session.accountName).take(160)}\n" +
+                    (account?.username ?: session.username).take(160)
                 isSaveEnabled = false
             })
-            if (!session.canApprove) {
-                row.addView(TextView(this).apply {
-                    text = getString(R.string.approval_blocked,
-                        session.approvalBlockedReasons.joinToString("\n") { getString(blockReason(it)) })
-                })
-            }
             val number = EditText(this).apply {
                 setHint(R.string.number_hint)
                 inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-                filters = arrayOf(InputFilter.LengthFilter(8))
                 isSaveEnabled = false
-                isEnabled = session.canApprove
                 if (Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
                 visibility = if (session.requiresNumberMatching) View.VISIBLE else View.GONE
             }
@@ -245,7 +243,7 @@ class MainActivity : AppCompatActivity() {
                         model.decide(session, approve, answer)
                     }
                 }
-                decisionButtons.add(button to (!approve || session.canApprove))
+                decisionButtons.add(button)
                 row.addView(button)
             }
             binding.challenges.addView(row)
@@ -294,33 +292,8 @@ class MainActivity : AppCompatActivity() {
             portalApprovalStatus = null
         }
         dialog.setCanceledOnTouchOutside(false)
-        dialog.show()
+        dialog.showSecurely()
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE).id = R.id.portalBackToWebsite
-    }
-
-    private fun blockReason(reason: MfaApprovalBlockReason): Int = when (reason) {
-        MfaApprovalBlockReason.UNSUPPORTED_MODE -> R.string.policy_mode
-        MfaApprovalBlockReason.MFA_DISABLED -> R.string.policy_disabled
-        MfaApprovalBlockReason.APP_LOCK_REQUIRED -> R.string.policy_app_lock
-        MfaApprovalBlockReason.APPROVAL_PIN_REQUIRED -> R.string.policy_approval_pin
-        MfaApprovalBlockReason.PIN_CHANGE_REQUIRED -> R.string.policy_pin_change
-        MfaApprovalBlockReason.APP_CONTEXT_REQUIRED -> R.string.policy_app_context
-        MfaApprovalBlockReason.LOCATION_CONTEXT_REQUIRED -> R.string.policy_location_context
-        MfaApprovalBlockReason.LOCATION_REQUIRED -> R.string.policy_location
-        MfaApprovalBlockReason.SILENT_REQUEST -> R.string.policy_silent
-        MfaApprovalBlockReason.NUMBER_MATCHING_DATA_MISSING -> R.string.policy_missing_number
-        MfaApprovalBlockReason.ADMIN_POLICY -> R.string.policy_admin
-        MfaApprovalBlockReason.UNKNOWN_POLICY -> R.string.policy_unknown
-        MfaApprovalBlockReason.MALFORMED_POLICY -> R.string.policy_malformed
-    }
-
-    private fun consumePushIntent(source: Intent?) {
-        val extras = source?.extras ?: return
-        val payload = extras.keySet().filterNot {
-            it.startsWith("google.") || it.startsWith("gcm.")
-        }.mapNotNull { key -> (extras.get(key) as? String)?.let { key to it } }.toMap()
-        source.replaceExtras(null as Bundle?)
-        (application as MfaSampleApplication).dispatchPush(payload)
     }
 
     private fun consumeIncomingIntent(source: Intent?) {
@@ -344,9 +317,9 @@ class MainActivity : AppCompatActivity() {
             source.data = null
             source.replaceExtras(null as Bundle?)
             source.action = null
-        } else {
-            consumePushIntent(source)
         }
+        source.replaceExtras(null as Bundle?)
+        setIntent(Intent())
     }
 
     private fun openPortal() {
@@ -371,7 +344,7 @@ class MainActivity : AppCompatActivity() {
             if (model.sessions.value.isNotEmpty()) showPortalApproval()
         } catch (error: Exception) {
             model.portalUnavailable(error)
-            Toast.makeText(this, if (error is MfaSdkException) error.code.name
+            Toast.makeText(this, if (error is MfaSdkException) error.category().name
                 else "PORTAL_WEBVIEW_UNAVAILABLE", Toast.LENGTH_LONG).show()
         }
         updateButtons()
@@ -451,7 +424,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(R.string.continue_setup) { _, _ -> model.confirmSetup(request.id) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> model.handoff.requests.cancel(request.id) }
             .setOnCancelListener { model.handoff.requests.cancel(request.id) }
-            .create().also { it.show() }
+            .create().also { it.showSecurely() }
         updateButtons()
     }
 

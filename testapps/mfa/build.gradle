@@ -14,11 +14,10 @@ buildscript {
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
 
-def policyProfile = project.findProperty('mfaSamplePolicyProfile') ?: 'CONSERVATIVE'
 def liveApplicationId = project.findProperty('mfaSampleApplicationId') ?: 'com.microsoft.identity.mfa.sample.live'
-if (!(policyProfile in ['CONSERVATIVE', 'AUTHENTICATOR']) ||
-        (policyProfile == 'AUTHENTICATOR' && liveApplicationId != 'com.azure.authenticator')) {
-    throw new GradleException('MFA policy profile must be CONSERVATIVE, or AUTHENTICATOR with its explicitly authorized application ID.')
+if (liveApplicationId == 'com.azure.authenticator' || project.hasProperty('mfaSamplePolicyProfile') ||
+        project.hasProperty('mfaSampleAuthenticatorCompatibility')) {
+    throw new GradleException('Use a dedicated provisioned sample identity; no compatibility or policy overrides.')
 }
 
 if (file('src/live/google-services.json').exists()) {
@@ -41,7 +40,6 @@ android {
         live {
             dimension 'mode'
             applicationId liveApplicationId
-            buildConfigField 'String', 'MFA_POLICY_PROFILE', "\"$policyProfile\""
             resValue 'string', 'app_name', 'MFA PoC - Live'
         }
     }
@@ -49,7 +47,10 @@ android {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
     }
-    kotlinOptions { jvmTarget = '1.8' }
+    kotlinOptions {
+        jvmTarget = '1.8'
+        freeCompilerArgs += '-opt-in=com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi'
+    }
     buildFeatures {
         viewBinding true
         buildConfig true
@@ -63,12 +64,13 @@ androidComponents {
 }
 
 dependencies {
-    implementation project(':mfa')
+    implementation project(':msal')
     implementation "androidx.appcompat:appcompat:$rootProject.ext.appCompatVersion"
     implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:$rootProject.ext.lifecycleKtxVersion"
     implementation "androidx.lifecycle:lifecycle-runtime-ktx:$rootProject.ext.lifecycleKtxVersion"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:$rootProject.ext.kotlinXCoroutinesVersion"
     testImplementation "junit:junit:$rootProject.ext.junitVersion"
+    testImplementation "org.robolectric:robolectric:$rootProject.ext.robolectricVersion"
     liveImplementation platform('com.google.firebase:firebase-bom:35.0.2')
     liveImplementation 'com.google.firebase:firebase-messaging'
 }

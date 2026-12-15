@@ -11,6 +11,8 @@
         android:theme="@style/Theme.MfaSample"
         android:networkSecurityConfig="@xml/live_page_network_security"
         android:usesCleartextTraffic="false">
+        <activity android:name=".NotificationTapActivity" android:exported="false"
+            android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.NoDisplay" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

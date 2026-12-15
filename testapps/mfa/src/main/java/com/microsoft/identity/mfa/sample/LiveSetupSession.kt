@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.mfa.sample
 
-import com.microsoft.identity.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import java.security.SecureRandom
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
