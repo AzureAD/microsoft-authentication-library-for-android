@@ -593,6 +593,64 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `redelivered push keeps its request route after polling moves the registration to another host`() = runBlocking {
+        for (restart in listOf(false, true)) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val first = manager.handlePushNotification(auth()).single()
+            val movedHost = "moved.mobileappcommunicator.auth.microsoft.com"
+            fixture.responseFields = { op, fields ->
+                when (op) {
+                    "PhoneAppCheckForAuthentication" -> fields.filterNot { it.name == "padUrl" } + MfaXml("padUrl", movedHost)
+                    "PhoneAppAuthentication" -> fields.filterNot { it.name == "guid" } + MfaXml("guid", OTHER_GUID)
+                    else -> fields
+                }
+            }
+            assertEquals(OTHER_GUID, manager.pullPendingNotifications().single().guid)
+            assertEquals(movedHost, URI(store.state.accounts.single().endpoint).host)
+            fixture.responseFields = { _, fields -> fields }
+
+            val target = if (restart) fixture.manager(store) else manager
+            val before = fixture.requests.size
+            val redelivered = target.handlePushNotification(auth()).single()
+            if (!restart) assertSame(first, redelivered)
+            assertEquals(listOf("PhoneAppAuthentication"), operations(fixture).drop(before))
+            assertEquals(HOST, fixture.requests.last().endpoint.host)
+            assertEquals(MfaDecision.DENIED, target.respond(redelivered, MfaAction.Deny))
+            assertEquals(HOST, fixture.requests.last().endpoint.host)
+            assertEquals(movedHost, URI(store.state.accounts.single().endpoint).host)
+        }
+    }
+
+    @Test
+    fun `token rotation rejects qualified or unrelated account results and keeps its guard`() = runBlocking {
+        val entries = listOf<(List<MfaXml>) -> MfaXml>(
+            { c -> MfaXml("ext:account", attributes = mapOf("xmlns:ext" to "urn:example:ext"),
+                children = c.map { MfaXml("ext:${it.name}", it.text) }) },
+            { c -> MfaXml("result", children = c) }
+        )
+        for (entry in entries) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            fixture.responseFields = { op, fields ->
+                if (op != "phoneAppCompleteDeviceTokenChangeV2Request") fields else fields.map { f ->
+                    if (f.name == "accountValidationResults") {
+                        MfaXml(f.name, children = listOf(entry(f.children.single().children)))
+                    } else f
+                }
+            }
+            val update = async { runCatching { manager.updatePushRegistration(NEW_TOKEN) } }
+            fixture.await("phoneAppStartDeviceTokenChangeV2Request")
+            assertTrue(error { manager.handlePushNotification(validation(true)) }.isGeneralError())
+            assertTrue((update.await().exceptionOrNull() as MfaSdkException).isGeneralError())
+            assertEquals(TOKEN, store.state.accounts.single().token)
+            assertTrue(account().id in store.state.blockedTokenUpdates)
+        }
+    }
+
+    @Test
     fun `polling skips a locally submitted request and still returns later accounts`() = runBlocking {
         val fixture = MfaTestFixture()
         val second = account("second").copy(dosPreventer = "second")

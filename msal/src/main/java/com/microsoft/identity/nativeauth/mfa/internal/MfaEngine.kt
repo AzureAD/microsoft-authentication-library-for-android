@@ -181,9 +181,16 @@ internal class MfaEngine(
             validatePush(guid, endpoint, payload)
             return emptyList()
         }
-        val candidates = mutex.withLock {
-            load().accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
+        val (candidates, known) = mutex.withLock {
+            val state = load()
+            val matching = state.accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
+            // A known request keeps its validated route even after another request moves its registration.
+            val route = sessions[guid]?.account?.let { MfaStoredState.Route.of(it) } ?: state.routes[guid]
+            val owner = route?.takeIf { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
+                ?.let { r -> state.accounts.singleOrNull { it.id == r.accountId } }
+            matching to owner?.takeIf { o -> matching.none { it.id == o.id } }
         }
+        if (known != null) return listOf(fetch(guid, known) ?: fail(MfaErrorCode.INVALID_SESSION))
         requireMfa(candidates.isNotEmpty(), MfaErrorCode.UNKNOWN_ACCOUNT)
         if (candidates.size == 1) {
             return listOf(fetch(guid, candidates.single(), endpoint) ?: fail(MfaErrorCode.INVALID_SESSION))
@@ -243,11 +250,12 @@ internal class MfaEngine(
                     ))
                 ), account.headers()).also {
                     numericSuccess(it.value("deviceTokenChangeResult"), "1")
-                    val results = it.child("accountValidationResults").children
-                    // Exactly one requested account: no duplicate, missing or unrelated outcomes.
-                    requireMfa(results.size == 1 && results.single().required("phoneAppDetailId") == account.id)
-                    requireMfa(results.single().value("validationResult") == "Success",
-                        MfaErrorCode.SERVICE_REJECTED)
+                    val list = it.child("accountValidationResults")
+                    // Exactly one requested protocol account: no duplicate, missing, unrelated or foreign outcomes.
+                    val result = list.children.singleOrNull() ?: fail(MfaErrorCode.INVALID_RESPONSE)
+                    requireMfa(result.name == "account" && result.namespace == list.namespace &&
+                        result.required("phoneAppDetailId") == account.id)
+                    requireMfa(result.value("validationResult") == "Success", MfaErrorCode.SERVICE_REJECTED)
                 }
             }
             withContext(NonCancellable) {
