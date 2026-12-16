@@ -14,10 +14,32 @@ internal data class MfaStoredState(
     @SerializedName("accounts") val accounts: List<Account> = emptyList(),
     @SerializedName("submitted") val submitted: Set<String> = emptySet(),
     @SerializedName("enrollments") val enrollments: Set<String> = emptySet(),
-    @SerializedName("blockedTokenUpdates") val blockedTokenUpdates: Set<String> = emptySet()
+    @SerializedName("blockedTokenUpdates") val blockedTokenUpdates: Set<String> = emptySet(),
+    // Trusted per-request routing, so a tap after restart reaches the request's own route.
+    @SerializedName("routes") val routes: Map<String, Route> = emptyMap()
 ) {
-    companion object { const val MAX_ACCOUNTS = 100 }
+    companion object {
+        const val MAX_ACCOUNTS = 100
+        const val MAX_ROUTES_PER_ACCOUNT = 32
+    }
     override fun toString(): String = "MfaStoredState(<redacted>)"
+
+    data class Route(
+        @SerializedName("accountId") val accountId: String,
+        @SerializedName("endpoint") val endpoint: String,
+        @SerializedName("replicationScope") val replicationScope: String,
+        @SerializedName("routingHint") val routingHint: String,
+        @SerializedName("countryCode") val countryCode: String
+    ) {
+        override fun toString(): String = "MfaStoredState.Route(<redacted>)"
+        fun applyTo(account: Account) = account.copy(endpoint = endpoint, replicationScope = replicationScope,
+            routingHint = routingHint, countryCode = countryCode)
+
+        companion object {
+            fun of(account: Account) = Route(account.id, account.endpoint, account.replicationScope,
+                account.routingHint, account.countryCode)
+        }
+    }
 
     data class Account(
         @SerializedName("id") val id: String,
@@ -65,6 +87,15 @@ internal data class MfaStoredState(
                 MfaEndpointPolicy.service(endpoint)
             }
             MfaProof.validation(it.secret, 0)
+        }
+        requireMfa(routes.values.groupingBy { it.accountId }.eachCount().all { (id, count) ->
+            count <= MAX_ROUTES_PER_ACCOUNT && accounts.any { it.id == id }
+        }, MfaErrorCode.STORAGE_FAILURE)
+        routes.forEach { (guid, route) ->
+            requireMfa(guid.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) &&
+                guid !in submitted && route.applyTo(accounts.single { it.id == route.accountId }).hasValidHeaders(),
+                MfaErrorCode.STORAGE_FAILURE)
+            MfaEndpointPolicy.service(route.endpoint)
         }
     }
 }

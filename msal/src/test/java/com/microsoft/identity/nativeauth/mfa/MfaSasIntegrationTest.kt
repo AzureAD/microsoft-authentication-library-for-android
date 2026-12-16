@@ -551,6 +551,75 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `tap and decision after restart use the persisted request route rather than a later account route`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val firstUrl = "https://$HOST/first?route=1"
+        fixture.responseFields = { _, fields -> fields + MfaXml("routingHint", "first") }
+        val first = manager.handlePushNotification(auth() + ("url" to firstUrl)).single()
+        fixture.responseFields = { _, fields -> fields.filterNot { it.name == "guid" } +
+            listOf(MfaXml("guid", OTHER_GUID), MfaXml("routingHint", "second")) }
+        manager.handlePushNotification(auth() + mapOf("guid" to OTHER_GUID, "url" to "$HOST/second"))
+        fixture.responseFields = { _, fields -> fields }
+        val latest = store.state.accounts.single()
+        assertEquals("second", latest.routingHint)
+
+        val restarted = fixture.manager(store)
+        val before = fixture.requests.size
+        val refreshed = restarted.handlePushNotification(first.notificationData).single()
+        assertEquals(MfaDecision.DENIED, restarted.respond(refreshed, MfaAction.Deny))
+        assertEquals(listOf("PhoneAppAuthentication", "PhoneAppAuthentication", "PhoneAppAuthenticationResult"),
+            operations(fixture).drop(before))
+        for (request in fixture.requests.drop(before)) {
+            assertEquals(URI(firstUrl), request.endpoint)
+            assertEquals("first", request.headers["x-ms-routing-hint"])
+        }
+        assertEquals(latest, store.state.accounts.single())
+        assertEquals(setOf(OTHER_GUID), store.state.routes.keys)
+    }
+
+    @Test
+    fun `persisted request routes are capped per registration`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val guids = (0..MfaStoredState.MAX_ROUTES_PER_ACCOUNT).map { "11111111-1111-4111-8111-%012d".format(it) }
+        for (guid in guids) {
+            fixture.responseFields = { _, fields -> fields.filterNot { it.name == "guid" } + MfaXml("guid", guid) }
+            manager.handlePushNotification(auth() + ("guid" to guid))
+        }
+        assertEquals(guids.drop(1).toSet(), store.state.routes.keys)
+    }
+
+    @Test
+    fun `polling skips a locally submitted request and still returns later accounts`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val second = account("second").copy(dosPreventer = "second")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), second)))
+        val manager = fixture.manager(store)
+        val submitted = manager.handlePushNotification(auth()).single()
+        assertEquals(MfaDecision.DENIED, manager.respond(submitted, MfaAction.Deny))
+
+        fixture.intercept = { op, fields ->
+            if (op == "PhoneAppCheckForAuthentication") {
+                fixture.fetchedAccount = if (fields.value("dosPreventer") == second.dosPreventer) second else account()
+            }
+            null
+        }
+        fixture.responseFields = { op, fields ->
+            if (op == "PhoneAppAuthentication" && fixture.fetchedAccount.id == second.id) {
+                fields.filterNot { it.name == "guid" } + MfaXml("guid", OTHER_GUID)
+            } else fields
+        }
+        val pending = manager.pullPendingNotifications().single()
+        assertEquals(OTHER_GUID, pending.guid)
+        assertEquals(second.id, pending.registrationId)
+        assertEquals(setOf(OTHER_GUID), store.state.routes.keys)
+        assertTrue(GUID in store.state.submitted)
+    }
+
+    @Test
     fun `tap refreshes the exact pushed or pulled request after restart without submitting a decision`() = runBlocking {
         for (pull in listOf(false, true)) {
             val fixture = MfaTestFixture()

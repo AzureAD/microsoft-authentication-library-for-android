@@ -174,7 +174,7 @@ internal class MfaEngine(
                 load().accounts.singleOrNull { it.id == payload["registrationId"] }
                     ?: fail(MfaErrorCode.REGISTRATION_NOT_FOUND)
             }
-            return listOf(fetch(guid, account))
+            return listOf(fetch(guid, account) ?: fail(MfaErrorCode.INVALID_SESSION))
         }
         val endpoint = MfaEndpointPolicy.notification(payload["url"] ?: fail(MfaErrorCode.INVALID_NOTIFICATION))
         if (payload["type"] == "validate") {
@@ -185,7 +185,9 @@ internal class MfaEngine(
             load().accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
         }
         requireMfa(candidates.isNotEmpty(), MfaErrorCode.UNKNOWN_ACCOUNT)
-        if (candidates.size == 1) return listOf(fetch(guid, candidates.single(), endpoint))
+        if (candidates.size == 1) {
+            return listOf(fetch(guid, candidates.single(), endpoint) ?: fail(MfaErrorCode.INVALID_SESSION))
+        }
         var firstFailure: MfaProtocolException? = null
         for (account in candidates) {
             try {
@@ -311,15 +313,19 @@ internal class MfaEngine(
     private suspend fun fetch(
         guid: String, expected: MfaStoredState.Account,
         endpoint: URI? = null, proof: String = "", discoveryRevision: Long? = null
-    ): MfaAuthSession {
+    ): MfaAuthSession? {
         val (revision, pinned, token) = mutex.withLock {
             val state = load()
             requireMfa(guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val session = sessions[guid]
-            requireMfa(session == null || session.account.id == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
-            // Taps and decisions reuse the trusted request route, but tokens can rotate during discovery.
+            val stored = state.routes[guid]
+            requireMfa((session == null || session.account.id == expected.id) &&
+                (stored == null || stored.accountId == expected.id), MfaErrorCode.UNKNOWN_ACCOUNT)
+            // Taps and decisions reuse the trusted request route, which survives restarts,
+            // but tokens can rotate during discovery.
             val current = state.accounts.single { it.id == expected.id }
-            Triple(discoveryRevision ?: ++refreshSequence, session?.account?.takeIf { endpoint == null }, current.token)
+            val trusted = if (endpoint == null) session?.account ?: stored?.applyTo(current) else null
+            Triple(discoveryRevision ?: ++refreshSequence, trusted, current.token)
         }
         val route = pinned ?: expected
         val target = endpoint ?: MfaEndpointPolicy.service(route.endpoint)
@@ -359,7 +365,11 @@ internal class MfaEngine(
             MfaErrorCode.UNSUPPORTED_POLICY)
         return mutex.withLock {
             val state = load()
-            requireMfa(id !in state.submitted, MfaErrorCode.INVALID_SESSION)
+            if (id in state.submitted) {
+                // A locally submitted request stays replay-blocked; polling moves on to other accounts.
+                if (guid.isEmpty()) return@withLock null
+                fail(MfaErrorCode.INVALID_SESSION)
+            }
             val latestAccount = state.accounts.singleOrNull { it.id == expected.id }
                 ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
             val existing = sessions[id]
@@ -377,10 +387,12 @@ internal class MfaEngine(
                 dosPreventer = optional("dosPreventer")?.takeIf { it.isNotBlank() } ?: base.dosPreventer)
             requireMfa(merged.hasValidHeaders())
             if (existing != null && existing.revision > revision) return@withLock existing.publicValue
-            if (updateAccount) {
-                commit(state.copy(accounts = state.accounts.map { if (it.id == expected.id) merged else it }))
-                accountRevisions[expected.id] = revision
-            }
+            val accounts = if (updateAccount) {
+                state.accounts.map { if (it.id == expected.id) merged else it }
+            } else state.accounts
+            commit(state.copy(accounts = accounts,
+                routes = capRoutes(state.routes - id + (id to MfaStoredState.Route.of(merged)), expected.id)))
+            if (updateAccount) accountRevisions[expected.id] = revision
             val issued = existing?.publicValue ?: MfaAuthSession.create(
                 id, expected.id, expected.name, expected.username, number,
                 mapOf("type" to TAP_TYPE, "guid" to id, "registrationId" to expected.id)
@@ -402,13 +414,13 @@ internal class MfaEngine(
             session.account
         }
         // Recheck authoritative requirements before persisting the one-way submission guard.
-        fetch(value.guid, account)
+        fetch(value.guid, account) ?: fail(MfaErrorCode.INVALID_SESSION)
         val (route, token) = mutex.withLock {
             val state = load()
             requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val current = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_SESSION)
             val currentToken = state.accounts.single { it.id == account.id }.token
-            commit(state.copy(submitted = state.submitted + value.guid))
+            commit(state.copy(submitted = state.submitted + value.guid, routes = state.routes - value.guid))
             sessions.remove(value.guid)
             current.account to currentToken
         }
@@ -466,6 +478,13 @@ internal class MfaEngine(
             throw error
         }
         snapshot = next
+    }
+
+    // Keep the most recently refreshed routes; an evicted request falls back to the account route.
+    private fun capRoutes(routes: Map<String, MfaStoredState.Route>, accountId: String):
+        Map<String, MfaStoredState.Route> {
+        val owned = routes.filterValues { it.accountId == accountId }.keys
+        return routes - owned.take(maxOf(0, owned.size - MfaStoredState.MAX_ROUTES_PER_ACCOUNT)).toSet()
     }
 
     private fun numericSuccess(code: String, success: String) {

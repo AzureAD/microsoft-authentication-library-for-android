@@ -82,6 +82,16 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
                 id.asString.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")),
                 MfaErrorCode.STORAGE_FAILURE)
         }
+        // Stores written before per-request routing omit this field.
+        root.get("routes")?.let { routes ->
+            requireMfa(routes.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
+            for ((_, route) in routes.asJsonObject.entrySet()) {
+                requireMfa(route.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
+                for (field in listOf("accountId", "endpoint", "replicationScope", "routingHint", "countryCode")) {
+                    requiredString(route.asJsonObject, field)
+                }
+            }
+        }
         for (field in listOf("enrollments", "blockedTokenUpdates")) {
             val values = root.get(field)
             requireMfa(values != null && values.isJsonArray, MfaErrorCode.STORAGE_FAILURE)
