@@ -148,8 +148,7 @@ internal class MfaServiceClient(
             "AppName" to appName, "AppVersion" to appVersion
         ) + headers
         requireMfa(allHeaders.all { (key, value) ->
-            key.matches(Regex("[A-Za-z0-9-]{1,128}")) && value.length <= 4096 &&
-                value.all { it in ' '..'~' }
+            key.matches(Regex("[A-Za-z0-9-]{1,128}")) && isValidHeaderValue(value)
         })
         val response = transport.send(MfaWireRequest(endpoint, allHeaders,
             body.encoded().toByteArray(Charsets.UTF_8)))
@@ -172,5 +171,11 @@ internal class MfaServiceClient(
     companion object {
         const val NAMESPACE = "http://www.phonefactor.com/PfPaWs"
         const val SOAP = "http://schemas.xmlsoap.org/soap/envelope/"
+
+        fun resolveAppVersion(versionName: String?, versionCode: Int): String =
+            versionName?.takeIf { isValidHeaderValue(it) && it.isNotBlank() } ?: versionCode.toString()
+
+        private fun isValidHeaderValue(value: String): Boolean =
+            value.length <= 4096 && value.all { it in ' '..'~' }
     }
 }

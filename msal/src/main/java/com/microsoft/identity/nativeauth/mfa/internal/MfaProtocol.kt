@@ -203,6 +203,7 @@ internal class MfaXml(
             requireMfa(++count <= 4096 && stack.size < 32 && root == null)
             val values = LinkedHashMap<String, String>()
             for (i in 0 until attrs.length) {
+                if (attrs.getURI(i).isNotEmpty()) continue
                 requireMfa(values.put(attrs.getLocalName(i), attrs.getValue(i)) == null)
             }
             stack.add(Node(localName, uri, values))

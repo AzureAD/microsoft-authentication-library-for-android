@@ -104,10 +104,10 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Handles an FCM data message without presenting UI or submitting a user decision.
      *
      * Validates recognized MFA fields and their account/pending-operation context.
-     * Authentication notifications retrieve sessions; enrollment/token-update validation completes
-     * the corresponding pending operation and returns no sessions. Forward validation pushes even
-     * while registration or token update is pending. Unrelated notifications return an empty list
-     * without a service call; malformed or mismatched MFA input throws rather than appearing empty.
+     * Authentication notifications retrieve sessions from the service on every delivery.
+     * Forward validation pushes while registration or token update is pending. They complete
+     * the corresponding operation and return no sessions. Unrelated notifications return an empty
+     * list without a service call; malformed or mismatched MFA input throws instead.
      *
      * Returned sessions support both approval and denial; unsupported policy fails retrieval.
      * On delivery, pass the FCM data map. For each returned session, copy its entire
@@ -129,6 +129,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      *
      * No accounts means no service calls. An account check/fetch failure or
      * unsupported policy throws instead of returning misleading empty or partial results.
+     * Polling refreshes known requests without replacing the session objects issued by this manager.
      * Every returned session supports approval and denial, subject to current service validation.
      * Retain the original session for [respond]; the host owns presentation.
      *
@@ -248,7 +249,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                         @Suppress("DEPRECATION")
                         val info = app.packageManager.getPackageInfo(app.packageName, 0)
                         @Suppress("DEPRECATION")
-                        val version = info.versionName ?: info.versionCode.toString()
+                        val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
                         MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
                             MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
                                 Build.VERSION.RELEASE, Build.MODEL))

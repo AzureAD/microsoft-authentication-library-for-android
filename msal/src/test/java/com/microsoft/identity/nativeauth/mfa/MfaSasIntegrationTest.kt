@@ -25,6 +25,21 @@ import org.junit.Test
 
 class MfaSasIntegrationTest {
     @Test
+    fun `unsafe version names use the Android version code in both headers and XML`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val version = MfaServiceClient.resolveAppVersion("1.0-\u03b2", 42)
+        val client = MfaServiceClient(fixture, PACKAGE, version, "16", "Synthetic")
+        MfaEngine(registeredStore(), client).pull()
+        val request = fixture.requests.first()
+        assertEquals("42", request.headers["AppVersion"])
+        assertEquals("42", MfaXml.parse(request.body).child("request").children.single().value("version"))
+        assertEquals("1.0-beta", MfaServiceClient.resolveAppVersion("1.0-beta", 42))
+        for (name in listOf(null, " ", "1.0\n", "a".repeat(4097))) {
+            assertEquals("42", MfaServiceClient.resolveAppVersion(name, 42))
+        }
+    }
+
+    @Test
     fun `push lookup survives an unrelated failed account check but pull still fails`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
@@ -39,13 +54,14 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `late session fetch does not restore stale missing routing metadata`() = runBlocking {
+    fun `late session fetch preserves the newer account endpoint and routing metadata`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
         val manager = fixture.manager(store)
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val otherGuid = "11111111-1111-4111-8111-111111111112"
+        val newEndpoint = "https://$HOST/current?route=new"
         fixture.intercept = { op, fields ->
             if (op == "PhoneAppAuthentication" && fields.child("phoneAppContext").value("guid") == GUID) {
                 entered.complete(Unit)
@@ -54,17 +70,44 @@ class MfaSasIntegrationTest {
             null
         }
         val delayed = async { manager.handlePushNotification(auth()) }
-        withTimeout(5_000) { entered.await() }
         try {
+            withTimeout(5_000) { entered.await() }
             fixture.responseFields = { _, fields -> fields.filterNot { it.name == "guid" } +
                 listOf(MfaXml("guid", otherGuid), MfaXml("routingHint", "updated")) }
-            manager.handlePushNotification(auth() + ("guid" to otherGuid))
+            manager.handlePushNotification(auth() + mapOf("guid" to otherGuid, "url" to newEndpoint))
         } finally {
             fixture.responseFields = { _, fields -> fields }
             release.complete(Unit)
         }
-        delayed.await()
+        val original = delayed.await().single()
         assertEquals("updated", store.state.accounts.single().routingHint)
+        assertEquals(newEndpoint, store.state.accounts.single().endpoint)
+        assertEquals(MfaDecision.DENIED, manager.respond(original, MfaAction.Deny))
+        assertEquals(URI(account().endpoint), fixture.requests.last().endpoint)
+        assertEquals(newEndpoint, store.state.accounts.single().endpoint)
+    }
+
+    @Test
+    fun `late duplicate push cannot revert the route used for a decision`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager(registeredStore())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        fixture.intercept = { _, _ ->
+            if (entered.complete(Unit)) release.await()
+            null
+        }
+        val delayed = async { manager.handlePushNotification(auth()).single() }
+        val newEndpoint = "https://$HOST/current?route=new"
+        val session = try {
+            withTimeout(5_000) { entered.await() }
+            manager.handlePushNotification(auth() + ("url" to newEndpoint)).single()
+        } finally {
+            release.complete(Unit)
+        }
+        assertSame(session, delayed.await())
+        assertEquals(MfaDecision.DENIED, manager.respond(session, MfaAction.Deny))
+        assertEquals(URI(newEndpoint), fixture.requests.last().endpoint)
     }
 
     @Test
@@ -361,6 +404,18 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `polling an existing request refreshes the route without replacing the issued session`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val session = manager.handlePushNotification(auth() + ("url" to "$HOST/push")).single()
+        assertSame(session, manager.pullPendingNotifications().single())
+        assertEquals(account().endpoint, store.state.accounts.single().endpoint)
+        assertEquals(MfaDecision.DENIED, manager.respond(session, MfaAction.Deny))
+        assertEquals(URI(account().endpoint), fixture.requests.last().endpoint)
+    }
+
+    @Test
     fun `decision acknowledgments use the pending account and do not require envelope version 1_6`() = runBlocking {
         for ((action, version) in listOf(MfaAction.Approve("42") to null, MfaAction.Deny to "1.7")) {
             val fixture = MfaTestFixture()
@@ -404,6 +459,7 @@ class MfaSasIntegrationTest {
                     listOfNotNull(policy?.let { MfaXml("userCredentialPolicy", it) }) else fields
             }
             assertTrue(error { fixture.manager(store).handlePushNotification(auth()) }.isGeneralError())
+            assertEquals("UNSUPPORTED_POLICY", error { manager.handlePushNotification(auth()) }.errorMessage)
             assertTrue(error { manager.pullPendingNotifications() }.isGeneralError())
             assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isGeneralError())
             assertTrue(store.state.submitted.isEmpty())
@@ -608,6 +664,24 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `rotation requires the registered tenant but ignores UUID casing`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val registered = account().copy(tenantId = "abcdef12-2222-4222-8222-222222222222")
+        fixture.fetchedAccount = registered
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(registered)))
+        val manager = fixture.manager(store)
+        val update = async { manager.updatePushRegistration(NEW_TOKEN) }
+        fixture.await("phoneAppStartDeviceTokenChangeV2Request")
+        val push = validation(rotation = true)
+        assertEquals("INVALID_NOTIFICATION", error { manager.handlePushNotification(push - "tenantId") }.errorMessage)
+        assertEquals("INVALID_NOTIFICATION", error { manager.handlePushNotification(push) }.errorMessage)
+        manager.handlePushNotification(push + ("tenantId" to registered.tenantId.uppercase()))
+        update.await()
+        assertEquals(NEW_TOKEN, store.state.accounts.single().token)
+        assertTrue(store.state.blockedTokenUpdates.isEmpty())
+    }
+
+    @Test
     fun `early V2 validation does not commit before start acknowledgment`() = runBlocking {
         val fixture = MfaTestFixture()
         val release = CompletableDeferred<Unit>()
@@ -776,6 +850,19 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `a namespaced mode does not establish the authentication policy`() = runBlocking {
+        val fixture = MfaTestFixture()
+        fixture.responseFields = { _, fields ->
+            fields.map {
+                if (it.name == "phoneAppInfo") MfaXml(it.name, children = it.children,
+                    attributes = mapOf("xmlns:ext" to "urn:extension", "ext:mode" to "standard")) else it
+            }
+        }
+        val manager = fixture.manager(registeredStore())
+        assertEquals("UNSUPPORTED_POLICY", error { manager.handlePushNotification(auth()) }.errorMessage)
+    }
+
+    @Test
     fun `wire parsing rejects transport-only success malformed duplicate and hostile XML`() = runBlocking {
         val fixture = MfaTestFixture()
         val client = MfaServiceClient(fixture, PACKAGE, "1", "16", "Synthetic")
@@ -784,6 +871,8 @@ class MfaSasIntegrationTest {
             "<pfpMessage><response><status disposition=\"success\"/><status disposition=\"failure\"/></response></pfpMessage>",
             "<pfpMessage><response><status xmlns=\"urn:unexpected\" disposition=\"success\"/>" +
                 "<phoneAppCheckForAuthenticationResponse/></response></pfpMessage>",
+            "<pfpMessage xmlns:ext=\"urn:extension\"><response><status ext:disposition=\"success\">" +
+                "<error-id>0</error-id></status><phoneAppCheckForAuthenticationResponse/></response></pfpMessage>",
             "<!DOCTYPE a [<!ENTITY x SYSTEM 'file:///sensitive'>]><a>&x;</a>",
             "<pfpMessage><response><status disposition=\"success\"><error-id>0</error-id></status><phoneAppCheckForAuthenticationResponse>" +
                 "<checkForAuthenticationResult>1</checkForAuthenticationResult>" +

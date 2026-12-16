@@ -4,7 +4,7 @@ vNext
 ----------
 - [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process. (AB#3843918) (#2673)
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps. (AB#3843918) (#2673)
-- [PATCH] Require a supported credential policy and complete number-matching challenge before creating MFA sessions or submitting decisions. Report an inactive number-matching challenge as `isInvalidChallenge()`. (AB#3843918) (#2673)
+- [PATCH] Require a supported credential policy and complete number-matching challenge on every MFA session retrieval and decision. Refresh routing on repeated pushes and polls. Report an inactive number-matching challenge as `isInvalidChallenge()`. (AB#3843918) (#2673)
 - [PATCH] Update experimental MFA requests and accept challenges that omit the legacy PIN-change flag. Preserve enrollment routing for token rotation and add the `isUserSignedInWithMismatchedAccount()` error classifier. (AB#3843918) (#2673)
 - [PATCH] Send experimental MFA requests through Common's HTTP client with a 45-second request deadline and without adding OkHttp, report unknown tapped registrations as `isRegistrationNotFound()`, and log safe MFA failure diagnostics. (AB#3843918) (#2673)
 - [PATCH] Disable failing MSAL E2E tests. (AB#3835047) (#2658).

@@ -171,7 +171,7 @@ internal class MfaEngine(
                     ?: fail(MfaErrorCode.REGISTRATION_NOT_FOUND)
             }
             // Tap data identifies the request; only stored routing and a fresh service response are trusted.
-            return listOf(fetch(guid, MfaEndpointPolicy.service(account.endpoint), account, "", refresh = true).publicValue)
+            return listOf(fetch(guid, account).publicValue)
         }
         val endpoint = MfaEndpointPolicy.notification(payload["url"] ?: fail(MfaErrorCode.INVALID_NOTIFICATION))
         if (payload["type"] == "validate") {
@@ -182,7 +182,7 @@ internal class MfaEngine(
             load().accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
         }
         requireMfa(candidates.isNotEmpty(), MfaErrorCode.UNKNOWN_ACCOUNT)
-        if (candidates.size == 1) return listOf(fetch(guid, endpoint, candidates.single(), "").publicValue)
+        if (candidates.size == 1) return listOf(fetch(guid, candidates.single(), endpoint).publicValue)
         var firstFailure: MfaProtocolException? = null
         for (account in candidates) {
             try {
@@ -206,7 +206,7 @@ internal class MfaEngine(
             requireMfa((payload["validationScenario"] ?: scenario) == scenario,
                 MfaErrorCode.INVALID_NOTIFICATION)
             if (p.account != null) {
-                requireMfa(tenantId == p.account.tenantId &&
+                requireMfa(p.account.tenantId.equals(tenantId, ignoreCase = true) &&
                     payload["oathCounter"]?.toLongOrNull()?.let { it >= 0 } == true,
                     MfaErrorCode.INVALID_NOTIFICATION)
                 requireMfa(p.validationGuids.add(guid), MfaErrorCode.INVALID_NOTIFICATION)
@@ -296,7 +296,7 @@ internal class MfaEngine(
             if (host.isEmpty()) continue
             requireMfa(response.required("username").equals(account.username, true), MfaErrorCode.UNKNOWN_ACCOUNT)
             val counter = response.required("oathCounter").toLongOrNull() ?: fail(MfaErrorCode.INVALID_RESPONSE)
-            val session = fetch("", MfaEndpointPolicy.notification(host), account,
+            val session = fetch("", account, MfaEndpointPolicy.notification(host),
                 MfaProof.validation(account.secret, counter)).publicValue
             found[session.guid] = session
         }
@@ -304,15 +304,14 @@ internal class MfaEngine(
     }
 
     private suspend fun fetch(
-        guid: String, endpoint: URI, expected: MfaStoredState.Account, proof: String,
-        refresh: Boolean = false
+        guid: String, expected: MfaStoredState.Account,
+        endpoint: URI = MfaEndpointPolicy.service(expected.endpoint), proof: String = ""
     ): Session {
-        mutex.withLock {
+        val sessionAtStart = mutex.withLock {
             val state = load()
             requireMfa(guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
-            if (!refresh) sessions[guid]?.let {
+            sessions[guid]?.also {
                 requireMfa(it.account.id == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
-                return it
             }
         }
         val response = client.phoneApp("PhoneAppAuthentication", endpoint,
@@ -352,20 +351,24 @@ internal class MfaEngine(
         return mutex.withLock {
             val state = load()
             requireMfa(id !in state.submitted, MfaErrorCode.INVALID_SESSION)
-            requireMfa(state.accounts.any { it.id == expected.id }, MfaErrorCode.UNKNOWN_ACCOUNT)
+            val latestAccount = state.accounts.singleOrNull { it.id == expected.id }
+                ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
             val existing = sessions[id]
             requireMfa(existing == null || existing.account.id == expected.id)
-            if (!refresh && existing != null) return@withLock existing
             requireMfa(existing == null || existing.publicValue.requiresNumberMatching == number,
                 MfaErrorCode.UNSUPPORTED_POLICY)
             // A concurrent token update owns token fields; metadata refresh must not overwrite them.
-            val latestAccount = state.accounts.single { it.id == expected.id }
             val merged = latestAccount.copy(endpoint = endpoint.toString(),
                 replicationScope = optional("replicationScope") ?: latestAccount.replicationScope,
                 routingHint = optional("routingHint") ?: latestAccount.routingHint,
                 countryCode = optional("countryCode") ?: latestAccount.countryCode,
                 dosPreventer = optional("dosPreventer")?.takeIf { it.isNotBlank() } ?: latestAccount.dosPreventer)
-            commit(state.copy(accounts = state.accounts.map { if (it.id == expected.id) merged else it }))
+            // A late response must not roll back a newer account route or a refresh of this same GUID.
+            if (latestAccount.endpoint == expected.endpoint) {
+                commit(state.copy(accounts = state.accounts.map { if (it.id == expected.id) merged else it }))
+            } else if (existing != null && existing !== sessionAtStart) {
+                return@withLock existing.copy(account = latestAccount)
+            }
             Session(existing?.publicValue ?: MfaAuthSession.create(
                 id, expected.id, expected.name, expected.username, number,
                 mapOf("type" to TAP_TYPE, "guid" to id, "registrationId" to expected.id)
@@ -374,7 +377,7 @@ internal class MfaEngine(
     }
 
     suspend fun respond(value: MfaAuthSession, action: MfaAction): MfaDecision {
-        val original = mutex.withLock {
+        val account = mutex.withLock {
             val state = load()
             requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val session = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
@@ -382,10 +385,11 @@ internal class MfaEngine(
             if (action is MfaAction.Approve) {
                 requireMfa(action.number?.matches(Regex("[0-9]{1,10}")) == true, MfaErrorCode.INVALID_NUMBER)
             }
-            session.copy(account = state.accounts.single { it.id == session.account.id })
+            // Use current credentials but keep this challenge's route distinct from other GUIDs.
+            state.accounts.single { it.id == session.account.id }.copy(endpoint = session.endpoint.toString())
         }
         // Recheck authoritative requirements before persisting the one-way submission guard.
-        val session = fetch(value.guid, original.endpoint, original.account, "", refresh = true)
+        val session = fetch(value.guid, account)
         mutex.withLock {
             val state = load()
             requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
