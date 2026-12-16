@@ -31,7 +31,8 @@ resources:
     endpoint: ANDROID_GITHUB
 
 pool:
-  vmImage: 'windows-2022'
+  name: MSSecurity-1ES-Build-Agents-Pool
+  demands: ImageOverride -equals MSSecurity-1ES-Windows-2022
 stages:
   - stage: build_and_test
     displayName: Build and Test
