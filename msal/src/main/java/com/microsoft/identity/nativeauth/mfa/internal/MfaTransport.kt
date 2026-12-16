@@ -175,7 +175,7 @@ internal class MfaServiceClient(
         fun resolveAppVersion(versionName: String?, versionCode: Int): String =
             versionName?.takeIf { isValidHeaderValue(it) && it.isNotBlank() } ?: versionCode.toString()
 
-        private fun isValidHeaderValue(value: String): Boolean =
+        fun isValidHeaderValue(value: String): Boolean =
             value.length <= 4096 && value.all { it in ' '..'~' }
     }
 }

@@ -41,6 +41,7 @@ internal data class MfaStoredState(
         fun headers() = mapOf("x-ms-client-tenant-id" to tenantId,
             "x-ms-client-replication-scope" to replicationScope, "x-ms-routing-hint" to routingHint,
             "x-ms-client-tenant-country-code" to countryCode)
+        fun hasValidHeaders() = headers().values.all { MfaServiceClient.isValidHeaderValue(it) }
     }
 
     fun validate() {
@@ -56,7 +57,7 @@ internal data class MfaStoredState(
         accounts.forEach {
             requireMfa(listOf(it.id, it.name, it.username, it.secret, it.tenantId, it.objectId,
                 it.endpoint, it.token, it.dosPreventer).all { v -> v.isNotBlank() } &&
-                it.token.length <= 4096 && it.previousToken.length <= 4096,
+                it.token.length <= 4096 && it.previousToken.length <= 4096 && it.hasValidHeaders(),
                 MfaErrorCode.STORAGE_FAILURE)
             MfaEndpointPolicy.service(it.endpoint)
             it.tokenUpdateEndpoint?.let { endpoint ->

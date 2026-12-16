@@ -117,8 +117,8 @@ class MfaDurableFileTest {
         val manager = fixture.manager(store)
         val session = manager.handlePushNotification(auth()).single()
         files.failStage = Stage.DIRECTORY_SYNC
-        // Respond refreshes metadata, then writes its replay guard before the decision POST.
-        files.failWrite = files.writes + 2
+        // Unchanged refresh metadata needs no write. The next write is the decision replay guard.
+        files.failWrite = files.writes + 1
         assertGeneral { manager.respond(session, MfaAction.Approve("42")) }
         assertTrue(fixture.requests.none { it.headers["x-ms-mac-action"] == "PhoneAppPinValidation" })
         val onDisk = FileStore(MfaDurableFile(base, JvmFiles())).load()
