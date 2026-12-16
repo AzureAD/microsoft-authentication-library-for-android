@@ -33,7 +33,6 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
 
 /**
@@ -131,7 +130,6 @@ class SignUpV2EmailPasswordTest : SignUpV2EmailAbstractTest() {
     }
 
     @Test
-    @Ignore("Disabled until Mail.tm OTP retrieval rate limiting (HTTP 429) is addressed.")
     fun hero2d_deferredPasswordResendInvalidThenValidOtp() {
         application = createApplication()
 
