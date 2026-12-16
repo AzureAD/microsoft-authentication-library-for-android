@@ -37,6 +37,8 @@ internal class MfaEngine(
     private var pending: Pending? = null
     private var updating = false
     private val sessions = HashMap<String, Session>()
+    // Newest refresh revision and code whose authoritative response for a request failed validation.
+    private val rejections = HashMap<String, Pair<Long, MfaErrorCode>>()
     private var refreshSequence = 0L
     private val accountRevisions = HashMap<String, Long>()
 
@@ -181,16 +183,14 @@ internal class MfaEngine(
             validatePush(guid, endpoint, payload)
             return emptyList()
         }
-        val (candidates, known) = mutex.withLock {
+        val candidates = mutex.withLock {
             val state = load()
-            val matching = state.accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
-            // A known request keeps its validated route even after another request moves its registration.
+            // A known request keeps its registration even after another request moves or reroutes it.
             val route = sessions[guid]?.account?.let { MfaStoredState.Route.of(it) } ?: state.routes[guid]
-            val owner = route?.takeIf { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
-                ?.let { r -> state.accounts.singleOrNull { it.id == r.accountId } }
-            matching to owner?.takeIf { o -> matching.none { it.id == o.id } }
+            route?.takeIf { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
+                ?.let { r -> state.accounts.singleOrNull { it.id == r.accountId } }?.let { listOf(it) }
+                ?: state.accounts.filter { URI(it.endpoint).host.equals(endpoint.host, ignoreCase = true) }
         }
-        if (known != null) return listOf(fetch(guid, known) ?: fail(MfaErrorCode.INVALID_SESSION))
         requireMfa(candidates.isNotEmpty(), MfaErrorCode.UNKNOWN_ACCOUNT)
         if (candidates.size == 1) {
             return listOf(fetch(guid, candidates.single(), endpoint) ?: fail(MfaErrorCode.INVALID_SESSION))
@@ -329,10 +329,10 @@ internal class MfaEngine(
             val stored = state.routes[guid]
             requireMfa((session == null || session.account.id == expected.id) &&
                 (stored == null || stored.accountId == expected.id), MfaErrorCode.UNKNOWN_ACCOUNT)
-            // Taps and decisions reuse the trusted request route, which survives restarts,
-            // but tokens can rotate during discovery.
+            // Taps, decisions and redelivered pushes reuse the trusted request route, which survives
+            // restarts, at any supplied endpoint; tokens can rotate during discovery.
             val current = state.accounts.single { it.id == expected.id }
-            val trusted = if (endpoint == null) session?.account ?: stored?.applyTo(current) else null
+            val trusted = session?.account ?: stored?.applyTo(current)
             Triple(discoveryRevision ?: ++refreshSequence, trusted, current.token)
         }
         val route = pinned ?: expected
@@ -341,6 +341,19 @@ internal class MfaEngine(
             listOf(client.context(guid, token, proof, true)), route.headers())
         val id = canonicalGuid(response.required("guid"), MfaErrorCode.INVALID_RESPONSE)
         requireMfa(guid.isEmpty() || id == guid)
+        try {
+            return accept(response, guid, id, expected, revision, pinned, target)
+        } catch (error: MfaProtocolException) {
+            withContext(NonCancellable) { mutex.withLock { reject(id, revision, error.code) } }
+            throw error
+        }
+    }
+
+    private suspend fun accept(
+        response: MfaXml, guid: String, id: String, expected: MfaStoredState.Account,
+        revision: Long, pinned: MfaStoredState.Account?, target: URI
+    ): MfaAuthSession? {
+        val route = pinned ?: expected
         val info = response.child("phoneAppInfo")
         fun field(name: String): MfaXml? {
             val matches = (response.children + info.children).filter { it.name == name }
@@ -378,6 +391,8 @@ internal class MfaEngine(
                 if (guid.isEmpty()) return@withLock null
                 fail(MfaErrorCode.INVALID_SESSION)
             }
+            // An older refresh still in flight cannot override a newer authoritative rejection.
+            requireNotRejected(id, revision)
             val latestAccount = state.accounts.singleOrNull { it.id == expected.id }
                 ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
             val existing = sessions[id]
@@ -406,8 +421,21 @@ internal class MfaEngine(
                 mapOf("type" to TAP_TYPE, "guid" to id, "registrationId" to expected.id)
             )
             sessions[id] = Session(issued, merged, revision)
+            rejections.remove(id)
             issued
         }
+    }
+
+    // Called under mutex. Only a rejection newer than the published session can block it.
+    private fun reject(guid: String, revision: Long, code: MfaErrorCode) {
+        if (revision > maxOf(sessions[guid]?.revision ?: 0L, rejections[guid]?.first ?: 0L)) {
+            rejections[guid] = revision to code
+        }
+    }
+
+    // Called under mutex. Fails with the newer rejection's code without consuming the session.
+    private fun requireNotRejected(guid: String, revision: Long) {
+        rejections[guid]?.let { (rejected, code) -> requireMfa(rejected < revision, code) }
     }
 
     suspend fun respond(value: MfaAuthSession, action: MfaAction): MfaDecision {
@@ -427,6 +455,8 @@ internal class MfaEngine(
             val state = load()
             requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val current = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_SESSION)
+            // A newer same-GUID rejection may complete after this decision's own refresh.
+            requireNotRejected(value.guid, current.revision)
             val currentToken = state.accounts.single { it.id == account.id }.token
             commit(state.copy(submitted = state.submitted + value.guid, routes = state.routes - value.guid))
             sessions.remove(value.guid)

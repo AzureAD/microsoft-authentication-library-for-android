@@ -624,6 +624,40 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `redelivered push keeps its request routing metadata after another request reroutes the registration`() = runBlocking {
+        for (restart in listOf(false, true)) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val firstUrl = "https://$HOST/first?route=1"
+            val push = auth() + ("url" to firstUrl)
+            fixture.responseFields = { _, fields -> fields + MfaXml("routingHint", "first") }
+            val first = manager.handlePushNotification(push).single()
+            fixture.responseFields = { _, fields -> fields.filterNot { it.name == "guid" } +
+                listOf(MfaXml("guid", OTHER_GUID), MfaXml("routingHint", "second")) }
+            manager.handlePushNotification(auth() + mapOf("guid" to OTHER_GUID, "url" to "$HOST/second"))
+            // The redelivered request's responses omit every optional routing field.
+            fixture.responseFields = { _, fields -> fields }
+            val latest = store.state.accounts.single()
+            assertEquals("second", latest.routingHint)
+
+            val target = if (restart) fixture.manager(store) else manager
+            val before = fixture.requests.size
+            val redelivered = target.handlePushNotification(push).single()
+            if (!restart) assertSame(first, redelivered)
+            assertEquals("first", store.state.routes.getValue(GUID).routingHint)
+            assertEquals(MfaDecision.DENIED, target.respond(redelivered, MfaAction.Deny))
+            assertEquals(listOf("PhoneAppAuthentication", "PhoneAppAuthentication", "PhoneAppAuthenticationResult"),
+                operations(fixture).drop(before))
+            for (request in fixture.requests.drop(before)) {
+                assertEquals(URI(firstUrl), request.endpoint)
+                assertEquals("first", request.headers["x-ms-routing-hint"])
+            }
+            assertEquals(latest, store.state.accounts.single())
+        }
+    }
+
+    @Test
     fun `token rotation rejects qualified or unrelated account results and keeps its guard`() = runBlocking {
         val entries = listOf<(List<MfaXml>) -> MfaXml>(
             { c -> MfaXml("ext:account", attributes = mapOf("xmlns:ext" to "urn:example:ext"),
@@ -830,6 +864,43 @@ class MfaSasIntegrationTest {
         assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isGeneralError())
         assertTrue(store.state.submitted.isEmpty())
         assertFalse(operations(fixture).contains("PhoneAppPinValidation"))
+    }
+
+    @Test
+    fun `older decision refresh cannot submit after a newer same GUID refresh requires app lock`() = runBlocking {
+        for (action in listOf(MfaAction.Approve("42"), MfaAction.Deny)) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val session = manager.handlePushNotification(auth()).single()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            fixture.intercept = { op, _ ->
+                if (op == "PhoneAppAuthentication" && entered.complete(Unit)) release.await()
+                null
+            }
+            val decision = async { runCatching { manager.respond(session, action) } }
+            try {
+                withTimeout(5_000) { entered.await() }
+                fixture.responseFields = { op, fields ->
+                    if (op == "PhoneAppAuthentication") fields.filterNot { it.name == "isAppLockRequired" } +
+                        MfaXml("isAppLockRequired", "yes") else fields
+                }
+                assertTrue(error { manager.handlePushNotification(session.notificationData) }.isGeneralError())
+            } finally {
+                fixture.responseFields = { _, fields -> fields }
+                release.complete(Unit)
+            }
+            val failure = error { decision.await().getOrThrow() }
+            assertTrue(failure.isGeneralError())
+            assertEquals("UNSUPPORTED_POLICY", failure.errorMessage)
+            assertTrue(store.state.submitted.isEmpty())
+            assertFalse(operations(fixture).any { it in setOf("PhoneAppPinValidation", "PhoneAppAuthenticationResult") })
+
+            // The rejection does not consume the session; a newer supported refresh can still decide.
+            val expected = if (action is MfaAction.Approve) MfaDecision.APPROVED else MfaDecision.DENIED
+            assertEquals(expected, manager.respond(session, action))
+        }
     }
 
     @Test
