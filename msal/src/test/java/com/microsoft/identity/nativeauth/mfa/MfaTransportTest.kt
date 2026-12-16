@@ -4,15 +4,21 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
+import com.microsoft.identity.common.java.net.CancellationSignal
 import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.common.java.net.HttpResponse
+import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
+import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
+import com.microsoft.identity.nativeauth.mfa.internal.MfaWireRequest
 import com.microsoft.identity.nativeauth.mfa.internal.MfaXml
 import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import java.net.URI
 import java.net.URL
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -20,6 +26,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MfaTransportTest {
+    @Test
+    fun `request deadline cancels in-flight I O without retrying`() = runBlocking {
+        val cancelled = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val client = object : HttpClient by UrlConnectionMfaTransport.defaultClient() {
+            override fun method(
+                httpMethod: HttpClient.HttpMethod, requestUrl: URL,
+                requestHeaders: Map<String, String>, requestContent: ByteArray?
+            ): HttpResponse {
+                attempts.incrementAndGet()
+                checkNotNull(CancellationSignal.getCurrentThreadSignal())
+                    .registerOnCancel { cancelled.countDown() }
+                check(cancelled.await(5, TimeUnit.SECONDS))
+                return HttpResponse(200, "<response/>", emptyMap())
+            }
+        }
+        val transport = UrlConnectionMfaTransport(client, requestTimeoutMillis = 1_000)
+        val failure = runCatching {
+            transport.send(MfaWireRequest(URI("https://${MfaTestFixture.HOST}/pad"), emptyMap(), byteArrayOf()))
+        }.exceptionOrNull()
+        assertEquals(MfaErrorCode.TRANSPORT_FAILURE, (failure as MfaProtocolException).code)
+        assertTrue(cancelled.await(1, TimeUnit.SECONDS))
+        assertEquals(1, attempts.get())
+    }
+
     @Test
     fun `503 and redirect responses never replay or follow a mutation despite queued success`() = runBlocking {
         val first = listOf(

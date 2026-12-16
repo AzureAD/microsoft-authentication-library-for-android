@@ -8,12 +8,14 @@ import com.microsoft.identity.common.java.net.NoRetryPolicy
 import com.microsoft.identity.common.java.net.UrlConnectionHttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.net.URI
+import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -25,21 +27,30 @@ internal interface MfaTransport {
 
 /** Sends each SAS request exactly once through Common's HTTP client. */
 internal class UrlConnectionMfaTransport(
-    private val client: HttpClient = defaultClient()
+    private val client: HttpClient = defaultClient(),
+    private val requestTimeoutMillis: Long = 45_000
 ) : MfaTransport {
     override suspend fun send(request: MfaWireRequest): MfaWireResponse {
         currentCoroutineContext().ensureActive()
         MfaEndpointPolicy.service(request.endpoint.toString())
         val url = request.endpoint.toURL()
         val body = request.body.copyOf()
-        return suspendCancellableCoroutine { continuation ->
+        return withTimeoutOrNull(requestTimeoutMillis) {
+            execute(url, request.headers, body)
+        } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
+    }
+
+    private suspend fun execute(
+        url: URL, headers: Map<String, String>, body: ByteArray
+    ): MfaWireResponse =
+        suspendCancellableCoroutine { continuation ->
             // Disconnects an in-flight request; a request not yet started is never sent.
             val signal = CancellationSignal()
             continuation.invokeOnCancellation { signal.cancel() }
             Dispatchers.IO.asExecutor().execute {
                 CancellationSignal.setForCurrentThread(signal)
                 val result = try {
-                    val response = client.method(HttpClient.HttpMethod.POST, url, request.headers, body)
+                    val response = client.method(HttpClient.HttpMethod.POST, url, headers, body)
                     Result.success(MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8)))
                 } catch (_: Exception) {
                     Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
@@ -51,7 +62,6 @@ internal class UrlConnectionMfaTransport(
                 }
             }
         }
-    }
 
     companion object {
         fun defaultClient(): HttpClient = UrlConnectionHttpClient.builder()
