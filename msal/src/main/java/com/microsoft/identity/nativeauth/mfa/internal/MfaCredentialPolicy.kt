@@ -15,7 +15,7 @@ internal object MfaCredentialPolicy {
     fun blockedReasons(
         encoded: String?, numberMatching: Boolean
     ): Set<MfaApprovalBlockReason> {
-        if (encoded.isNullOrEmpty()) return emptySet()
+        if (encoded == null) return setOf(UNKNOWN_POLICY)
         return try {
             valid(encoded.length <= ((MAX_BYTES + 2) / 3) * 4 &&
                 encoded.matches(Regex("[A-Za-z0-9_+/\\-]+={0,2}")))

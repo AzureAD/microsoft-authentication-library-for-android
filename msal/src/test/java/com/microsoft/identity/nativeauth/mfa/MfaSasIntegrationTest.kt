@@ -393,6 +393,25 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `complete number matching cannot replace missing credential policy on retrieval or refresh`() = runBlocking {
+        for (policy in listOf(null, "", "   ")) {
+            val fixture = MfaTestFixture()
+            val store = registeredStore()
+            val manager = fixture.manager(store)
+            val session = manager.handlePushNotification(auth()).single()
+            fixture.responseFields = { op, fields ->
+                if (op == "PhoneAppAuthentication") fields.filterNot { it.name == "userCredentialPolicy" } +
+                    listOfNotNull(policy?.let { MfaXml("userCredentialPolicy", it) }) else fields
+            }
+            assertTrue(error { fixture.manager(store).handlePushNotification(auth()) }.isGeneralError())
+            assertTrue(error { manager.pullPendingNotifications() }.isGeneralError())
+            assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isGeneralError())
+            assertTrue(store.state.submitted.isEmpty())
+            assertFalse(operations(fixture).contains("PhoneAppPinValidation"))
+        }
+    }
+
+    @Test
     fun `authoritative policy changes block decision before submission`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
@@ -515,6 +534,31 @@ class MfaSasIntegrationTest {
     }
 
     @Test
+    fun `inactive number match reports invalid challenge immediately and cannot be resubmitted`() = runBlocking {
+        val fixture = MfaTestFixture()
+        fixture.decisionCode = "5"
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val session = manager.handlePushNotification(auth()).single()
+        assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isInvalidChallenge())
+        assertTrue(error { manager.respond(session, MfaAction.Deny) }.isInvalidChallenge())
+        assertTrue(error { fixture.manager(store).handlePushNotification(auth()) }.isInvalidChallenge())
+        assertEquals(1, operations(fixture).count { it == "PhoneAppPinValidation" })
+        assertFalse(operations(fixture).contains("PhoneAppAuthenticationResult"))
+    }
+
+    @Test
+    fun `result five on denial is not a number matching result`() = runBlocking {
+        val fixture = MfaTestFixture()
+        fixture.responseFields = { op, fields ->
+            if (op == "PhoneAppAuthenticationResult") listOf(MfaXml("authenticationResultResult", "5")) else fields
+        }
+        val manager = fixture.manager(registeredStore())
+        val session = manager.handlePushNotification(auth()).single()
+        assertTrue(error { manager.respond(session, MfaAction.Deny) }.isGeneralError())
+    }
+
+    @Test
     fun `wrong number service rejection never returns denied or authorizes retry`() = runBlocking {
         val fixture = MfaTestFixture()
         fixture.decisionCode = "7"
@@ -522,6 +566,7 @@ class MfaSasIntegrationTest {
         val session = manager.handlePushNotification(auth()).single()
         assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isGeneralError())
         assertTrue(error { manager.respond(session, MfaAction.Approve("42")) }.isInvalidChallenge())
+        assertEquals(1, operations(fixture).count { it == "PhoneAppPinValidation" })
     }
 
     @Test

@@ -79,7 +79,7 @@ internal class MfaEngine(
                             MfaXml("osVersion", client.osVersion), MfaXml("appPackageName", client.appName),
                             MfaXml("notificationType", "FCM")
                         ), account.headers())
-                    numericSuccess(response, "deviceTokenChangeResult", "1")
+                    numericSuccess(response.value("deviceTokenChangeResult"), "1")
                     withContext(NonCancellable) {
                         mutex.withLock {
                             operation.startConfirmed = true
@@ -237,7 +237,7 @@ internal class MfaEngine(
                         ))
                     ))
                 ), account.headers()).also {
-                    numericSuccess(it, "deviceTokenChangeResult", "1")
+                    numericSuccess(it.value("deviceTokenChangeResult"), "1")
                     val results = it.child("accountValidationResults").children
                     // Exactly one requested account: no duplicate, missing or unrelated outcomes.
                     requireMfa(results.size == 1 && results.single().required("phoneAppDetailId") == account.id)
@@ -291,7 +291,7 @@ internal class MfaEngine(
                     MfaXml("previousDeviceToken", account.previousToken),
                     MfaXml("version", client.appVersion), MfaXml("osVersion", client.osVersion)
                 ), account.headers())
-            numericSuccess(response, "checkForAuthenticationResult", "1")
+            numericSuccess(response.value("checkForAuthenticationResult"), "1")
             val host = response.value("padUrl")
             if (host.isEmpty()) continue
             requireMfa(response.required("username").equals(account.username, true), MfaErrorCode.UNKNOWN_ACCOUNT)
@@ -406,9 +406,15 @@ internal class MfaEngine(
         val response = client.phoneApp(
             if (approve) "PhoneAppPinValidation" else "PhoneAppAuthenticationResult",
             session.endpoint, fields, session.account.headers())
-        numericSuccess(response, if (approve) "validationResult" else "authenticationResultResult",
-            if (approve) "6" else "1")
-        return if (approve) MfaDecision.APPROVED else MfaDecision.DENIED
+        if (approve) {
+            val result = response.value("validationResult")
+            // AuthNotInProgress is specific to number matching, not denial.
+            requireMfa(result != "5", MfaErrorCode.INVALID_SESSION)
+            numericSuccess(result, "6")
+            return MfaDecision.APPROVED
+        }
+        numericSuccess(response.value("authenticationResultResult"), "1")
+        return MfaDecision.DENIED
     }
 
     private suspend fun awaitValidation(operation: Pending): Validation =
@@ -441,8 +447,7 @@ internal class MfaEngine(
         snapshot = next
     }
 
-    private fun numericSuccess(xml: MfaXml, field: String, success: String) {
-        val code = xml.value(field)
+    private fun numericSuccess(code: String, success: String) {
         requireMfa(code.matches(Regex("[0-9]{1,10}")))
         requireMfa(code == success, MfaErrorCode.SERVICE_REJECTED)
     }
