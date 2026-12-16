@@ -867,8 +867,23 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `older decision refresh cannot submit after a newer same GUID refresh requires app lock`() = runBlocking {
-        for (action in listOf(MfaAction.Approve("42"), MfaAction.Deny)) {
+    fun `older decision refresh cannot submit after a newer same GUID response is rejected`() = runBlocking {
+        fun guid(value: String?): MfaTestFixture.() -> Unit = {
+            responseFields = { _, fields -> fields.filterNot { it.name == "guid" } + listOfNotNull(value?.let { MfaXml("guid", it) }) }
+        }
+        // Each newer response is received but fails validation; a transport failure (null) carries no verdict.
+        val newerResponses = listOf<Pair<String?, MfaTestFixture.() -> Unit>>(
+            "UNSUPPORTED_POLICY" to {
+                responseFields = { _, fields -> fields.filterNot { it.name == "isAppLockRequired" } +
+                    MfaXml("isAppLockRequired", "yes") }
+            },
+            "INVALID_RESPONSE" to guid(null),
+            "INVALID_RESPONSE" to guid("not-a-guid"),
+            "INVALID_RESPONSE" to guid(OTHER_GUID),
+            "SERVICE_REJECTED" to { intercept = { op, _ -> phone(op, emptyList(), disposition = "failure") } },
+            null to { intercept = { _, _ -> MfaWireResponse(503, byteArrayOf()) } }
+        )
+        for ((code, newer) in newerResponses) for (action in listOf(MfaAction.Approve("42"), MfaAction.Deny)) {
             val fixture = MfaTestFixture()
             val store = registeredStore()
             val manager = fixture.manager(store)
@@ -882,23 +897,25 @@ class MfaSasIntegrationTest {
             val decision = async { runCatching { manager.respond(session, action) } }
             try {
                 withTimeout(5_000) { entered.await() }
-                fixture.responseFields = { op, fields ->
-                    if (op == "PhoneAppAuthentication") fields.filterNot { it.name == "isAppLockRequired" } +
-                        MfaXml("isAppLockRequired", "yes") else fields
-                }
+                fixture.newer()
                 assertTrue(error { manager.handlePushNotification(session.notificationData) }.isGeneralError())
             } finally {
                 fixture.responseFields = { _, fields -> fields }
+                fixture.intercept = { _, _ -> null }
                 release.complete(Unit)
+            }
+            val expected = if (action is MfaAction.Approve) MfaDecision.APPROVED else MfaDecision.DENIED
+            if (code == null) {
+                assertEquals(expected, decision.await().getOrThrow())
+                continue
             }
             val failure = error { decision.await().getOrThrow() }
             assertTrue(failure.isGeneralError())
-            assertEquals("UNSUPPORTED_POLICY", failure.errorMessage)
+            assertEquals(code, failure.errorMessage)
             assertTrue(store.state.submitted.isEmpty())
             assertFalse(operations(fixture).any { it in setOf("PhoneAppPinValidation", "PhoneAppAuthenticationResult") })
 
             // The rejection does not consume the session; a newer supported refresh can still decide.
-            val expected = if (action is MfaAction.Approve) MfaDecision.APPROVED else MfaDecision.DENIED
             assertEquals(expected, manager.respond(session, action))
         }
     }

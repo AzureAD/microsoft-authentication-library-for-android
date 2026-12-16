@@ -337,14 +337,20 @@ internal class MfaEngine(
         }
         val route = pinned ?: expected
         val target = endpoint ?: MfaEndpointPolicy.service(route.endpoint)
-        val response = client.phoneApp("PhoneAppAuthentication", target,
-            listOf(client.context(guid, token, proof, true)), route.headers())
-        val id = canonicalGuid(response.required("guid"), MfaErrorCode.INVALID_RESPONSE)
-        requireMfa(guid.isEmpty() || id == guid)
+        var id = guid
         try {
+            val response = client.phoneApp("PhoneAppAuthentication", target,
+                listOf(client.context(guid, token, proof, true)), route.headers())
+            id = canonicalGuid(response.required("guid"), MfaErrorCode.INVALID_RESPONSE)
+            requireMfa(guid.isEmpty() || id == guid)
             return accept(response, guid, id, expected, revision, pinned, target)
         } catch (error: MfaProtocolException) {
-            withContext(NonCancellable) { mutex.withLock { reject(id, revision, error.code) } }
+            // Any received response that fails validation, including its GUID, rejects the requested
+            // request; an untrusted response GUID is used only for discovery. Transport failures carry no verdict.
+            val rejected = guid.ifEmpty { id }
+            if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE) {
+                withContext(NonCancellable) { mutex.withLock { reject(rejected, revision, error.code) } }
+            }
             throw error
         }
     }
