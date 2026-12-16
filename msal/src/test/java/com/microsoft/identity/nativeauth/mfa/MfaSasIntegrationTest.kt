@@ -326,9 +326,11 @@ class MfaSasIntegrationTest {
             val tap = session.notificationData
             val restarted = fixture.manager(store)
             val before = fixture.requests.size
-            assertEquals("UNKNOWN_ACCOUNT", error {
+            val unknownRegistration = error {
                 restarted.handlePushNotification(tap + ("registrationId" to "unknown"))
-            }.errorMessage)
+            }
+            assertTrue(unknownRegistration.isRegistrationNotFound())
+            assertEquals("REGISTRATION_NOT_FOUND", unknownRegistration.errorMessage)
             assertEquals("INVALID_NOTIFICATION", error {
                 restarted.handlePushNotification(tap + ("url" to HOST))
             }.errorMessage)

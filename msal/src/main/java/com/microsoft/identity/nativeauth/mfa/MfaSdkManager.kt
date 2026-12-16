@@ -12,7 +12,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
-import com.microsoft.identity.nativeauth.mfa.internal.OkHttpMfaTransport
+import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
@@ -25,7 +25,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
  * A failed storage commit disables further stateful work on this manager for the process lifetime:
  * the on-disk state may have advanced, and continuing from a cached snapshot is unsafe.
  *
- * SDK-originated errors use the same five classifiers across operations. Cancellation remains
+ * SDK-originated errors use the same six classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
  * Run all MFA operations in the application's manifest-declared default process. If a push
  * service runs in another process, forward the notification or token to the default process
@@ -250,7 +250,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                         @Suppress("DEPRECATION")
                         val version = info.versionName ?: info.versionCode.toString()
                         MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
-                            MfaServiceClient(OkHttpMfaTransport(), app.packageName, version,
+                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
                                 Build.VERSION.RELEASE, Build.MODEL))
                     }
                 }

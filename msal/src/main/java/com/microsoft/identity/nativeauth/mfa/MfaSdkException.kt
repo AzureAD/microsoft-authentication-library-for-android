@@ -55,6 +55,8 @@ class MfaSdkException private constructor(
      * The SDK detected that a successful token-provider result belongs to a different account.
      * Ask the user to sign in with the account for the requested registration. Provider failures
      * and internal account-association failures do not qualify.
+     * Not returned yet: no current operation accepts a token provider. It completes the six
+     * classifiers shared with iOS for future token-provider operations.
      */
     fun isUserSignedInWithMismatchedAccount(): Boolean = type == MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT
 

@@ -4,6 +4,7 @@
 
 package com.microsoft.identity.nativeauth.mfa.internal
 
+import com.microsoft.identity.common.java.logging.Logger
 import com.microsoft.identity.nativeauth.mfa.MfaErrorType
 import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import java.util.UUID
@@ -17,10 +18,12 @@ import kotlinx.coroutines.withContext
 
 internal enum class MfaErrorCode {
     INVALID_ACTIVATION, MISSING_PUSH_REGISTRATION, OPERATION_IN_PROGRESS, UNTRUSTED_ENDPOINT,
-    INVALID_NOTIFICATION, INVALID_RESPONSE, UNKNOWN_ACCOUNT, INVALID_SESSION, INVALID_NUMBER,
+    INVALID_NOTIFICATION, INVALID_RESPONSE, UNKNOWN_ACCOUNT, REGISTRATION_NOT_FOUND, INVALID_SESSION, INVALID_NUMBER,
     UNSUPPORTED_POLICY, SERVICE_REJECTED, VALIDATION_TIMEOUT, TRANSPORT_FAILURE,
     STORAGE_FAILURE, OUTCOME_UNKNOWN, INVALID_CONFIGURATION, DEFAULT_APP_PROCESS_REQUIRED
 }
+
+private const val TAG = "MfaOperation"
 
 internal class MfaProtocolException(val code: MfaErrorCode, val serviceCode: String? = null) :
     Exception(code.name, null)
@@ -40,14 +43,20 @@ internal suspend fun <T> mfaOperation(block: suspend () -> T): T {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                val type = when ((error as? MfaProtocolException)?.code) {
+                val protocol = error as? MfaProtocolException
+                val type = when (protocol?.code) {
                     MfaErrorCode.MISSING_PUSH_REGISTRATION -> MfaErrorType.PUSH_TOKEN_MISSING
+                    MfaErrorCode.REGISTRATION_NOT_FOUND -> MfaErrorType.REGISTRATION_NOT_FOUND
                     MfaErrorCode.INVALID_SESSION -> MfaErrorType.INVALID_CHALLENGE
                     MfaErrorCode.INVALID_NUMBER -> MfaErrorType.INVALID_CODE
                     else -> MfaErrorType.GENERAL_ERROR
                 }
+                // Only SDK-defined codes and numeric service codes; never payloads, tokens or identities.
+                Logger.warn(TAG, correlation.id, "MFA operation failed: " +
+                    (protocol?.code?.name ?: error.javaClass.simpleName) +
+                    (protocol?.serviceCode?.let { ", serviceCode=$it" } ?: ""))
                 Result.failure(MfaSdkException.create(type,
-                    (error as? MfaProtocolException)?.code?.name ?: "MFA operation failed.",
+                    protocol?.code?.name ?: "MFA operation failed.",
                     correlation.id))
             }
         }

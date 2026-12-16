@@ -168,7 +168,7 @@ internal class MfaEngine(
             requireMfa(payload.keys == setOf("type", "guid", "registrationId"), MfaErrorCode.INVALID_NOTIFICATION)
             val account = mutex.withLock {
                 load().accounts.singleOrNull { it.id == payload["registrationId"] }
-                    ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
+                    ?: fail(MfaErrorCode.REGISTRATION_NOT_FOUND)
             }
             // Tap data identifies the request; only stored routing and a fresh service response are trusted.
             return listOf(fetch(guid, MfaEndpointPolicy.service(account.endpoint), account, "", refresh = true).publicValue)

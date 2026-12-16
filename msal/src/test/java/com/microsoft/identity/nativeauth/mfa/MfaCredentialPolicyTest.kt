@@ -44,6 +44,18 @@ class MfaCredentialPolicyTest {
             reasons(policy(0x10, 1, 0x18, 2, 0x20, 2, 0x30, 2)))
     }
 
+    @Test fun decodesStandardUrlSafeAndUnpaddedPolicyEncodings() {
+        val timestamp = bytes(0x12, 11, 0x08) + ByteArray(9) { 0xff.toByte() } + bytes(1)
+        val raw = bytes(0x0a, 13) + timestamp + bytes(0x12, 2, 0x10, 1)
+        val standard = Base64.getEncoder().encodeToString(raw)
+        val urlSafe = encode(raw)
+        assertTrue(standard.contains('/') && standard != urlSafe && standard.endsWith('='))
+        for (value in listOf(standard, urlSafe, urlSafe.trimEnd('='))) {
+            assertTrue(value, reasons(value).isEmpty())
+        }
+        assertEquals(setOf(MALFORMED_POLICY), reasons("A" + urlSafe.take(4)))
+    }
+
     @Test fun implicitPhoneModeRequiresAnExplicitNumberMatchingPolicy() {
         assertTrue(reasons("EgIoAg==").isEmpty())
         assertEquals(setOf(NUMBER_MATCHING_DATA_MISSING), reasons("EgIoAg==", number = false))

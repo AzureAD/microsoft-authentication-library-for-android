@@ -2,24 +2,18 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.nativeauth.mfa.internal
 
+import com.microsoft.identity.common.java.net.CancellationSignal
+import com.microsoft.identity.common.java.net.HttpClient
+import com.microsoft.identity.common.java.net.NoRetryPolicy
+import com.microsoft.identity.common.java.net.UrlConnectionHttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
-import java.io.ByteArrayOutputStream
-import java.io.IOException
 import java.net.URI
 import java.util.UUID
-import java.util.concurrent.TimeUnit
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.CookieJar
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
-import okhttp3.Response
-import okio.BufferedSink
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -29,62 +23,44 @@ internal interface MfaTransport {
     suspend fun send(request: MfaWireRequest): MfaWireResponse
 }
 
-internal class OkHttpMfaTransport(baseClient: OkHttpClient = OkHttpClient()) : MfaTransport {
-    private val client = baseClient.newBuilder()
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
-        .cookieJar(CookieJar.NO_COOKIES).cache(null)
-        .connectTimeout(15, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS).callTimeout(45, TimeUnit.SECONDS).build()
-
+/** Sends each SAS request exactly once through Common's HTTP client. */
+internal class UrlConnectionMfaTransport(
+    private val client: HttpClient = defaultClient()
+) : MfaTransport {
     override suspend fun send(request: MfaWireRequest): MfaWireResponse {
         currentCoroutineContext().ensureActive()
         MfaEndpointPolicy.service(request.endpoint.toString())
-        // retryOnConnectionFailure does not suppress status-driven follow-ups (for example 503).
-        // Every SAS request is single-use, including buffered bodies that OkHttp could otherwise replay.
-        val bytes = request.body.copyOf()
-        val body = object : RequestBody() {
-            override fun contentType() = "text/xml; charset=utf-8".toMediaType()
-            override fun contentLength() = bytes.size.toLong()
-            override fun isOneShot() = true
-            override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
-        }
-        val builder = Request.Builder().url(request.endpoint.toString()).post(body)
-        request.headers.forEach { (key, value) -> builder.header(key, value) }
-        val call = client.newCall(builder.build())
+        val url = request.endpoint.toURL()
+        val body = request.body.copyOf()
         return suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation {
-                call.cancel()
+            // Disconnects an in-flight request; a request not yet started is never sent.
+            val signal = CancellationSignal()
+            continuation.invokeOnCancellation { signal.cancel() }
+            Dispatchers.IO.asExecutor().execute {
+                CancellationSignal.setForCurrentThread(signal)
+                val result = try {
+                    val response = client.method(HttpClient.HttpMethod.POST, url, request.headers, body)
+                    Result.success(MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8)))
+                } catch (_: Exception) {
+                    Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
+                } finally {
+                    CancellationSignal.clearCurrentThread()
+                }
+                if (continuation.isActive) {
+                    result.fold(continuation::resume, continuation::resumeWithException)
+                }
             }
-            call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (continuation.isActive) continuation.resumeWithException(
-                        MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
-                }
-                override fun onResponse(call: Call, response: Response) {
-                    try {
-                        val result = response.use {
-                            val body = it.body ?: fail(MfaErrorCode.INVALID_RESPONSE)
-                            requireMfa(body.contentLength() <= MfaXml.LIMIT)
-                            val output = ByteArrayOutputStream()
-                            body.byteStream().use { stream ->
-                                val buffer = ByteArray(8192)
-                                while (true) {
-                                    val size = stream.read(buffer)
-                                    if (size < 0) break
-                                    requireMfa(output.size() + size <= MfaXml.LIMIT)
-                                    output.write(buffer, 0, size)
-                                }
-                            }
-                            MfaWireResponse(it.code, output.toByteArray())
-                        }
-                        if (continuation.isActive) continuation.resume(result)
-                    } catch (e: Exception) {
-                        if (continuation.isActive) continuation.resumeWithException(
-                            if (e is MfaSdkException) e else MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
-                    }
-                }
-            })
         }
+    }
+
+    companion object {
+        fun defaultClient(): HttpClient = UrlConnectionHttpClient.builder()
+            .retryPolicy(NoRetryPolicy())
+            .connectTimeoutMs(15_000).readTimeoutMs(30_000)
+            // Fixed-length streaming stops HttpURLConnection from silently resending the body.
+            .followRedirects(false).useFixedLengthStreamingMode(true).useCaches(false)
+            .maxResponseBodyBytes(MfaXml.LIMIT).strictUtf8Decoding(true).redactIOExceptionDetails(true)
+            .build()
     }
 }
 
