@@ -7,6 +7,7 @@ package com.microsoft.identity.nativeauth.mfa
 import com.microsoft.identity.common.java.net.CancellationSignal
 import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.common.java.net.HttpResponse
+import com.microsoft.identity.nativeauth.mfa.internal.MfaEndpointPolicy
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
@@ -82,6 +83,35 @@ class MfaTransportTest {
                 assertEquals(1, server.requestCount)
                 assertEquals("POST", server.takeRequest(5, TimeUnit.SECONDS)?.method)
             }
+        }
+    }
+
+    @Test
+    fun `Graph deletion sends one bodiless DELETE and rejects other DELETE destinations`() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(204))
+            server.start()
+            val product = UrlConnectionMfaTransport.defaultClient()
+            val loopback = object : HttpClient by product {
+                override fun method(
+                    httpMethod: HttpClient.HttpMethod, requestUrl: URL,
+                    requestHeaders: Map<String, String>, requestContent: ByteArray?
+                ): HttpResponse = product.method(httpMethod, server.url("/graph").toUrl(), requestHeaders, requestContent)
+            }
+            val transport = UrlConnectionMfaTransport(loopback)
+            MfaServiceClient(transport, "com.contoso.mfatest", "1", "16", "Synthetic").deleteAuthenticatorMethod(
+                MfaEndpointPolicy.authenticatorMethod(MfaTestFixture.account().objectId, "method-1"), "graph-token")
+            val failure = runCatching {
+                transport.send(MfaWireRequest(URI("https://${MfaTestFixture.HOST}/pad"), emptyMap(), byteArrayOf(),
+                    HttpClient.HttpMethod.DELETE))
+            }.exceptionOrNull()
+
+            assertEquals(MfaErrorCode.UNTRUSTED_ENDPOINT, (failure as MfaProtocolException).code)
+            assertEquals(1, server.requestCount)
+            val request = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+            assertEquals("DELETE", request.method)
+            assertEquals("Bearer graph-token", request.getHeader("Authorization"))
+            assertEquals(0L, request.bodySize)
         }
     }
 }

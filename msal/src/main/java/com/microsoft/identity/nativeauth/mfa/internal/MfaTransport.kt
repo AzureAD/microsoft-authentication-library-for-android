@@ -19,29 +19,38 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-internal class MfaWireRequest(val endpoint: URI, val headers: Map<String, String>, val body: ByteArray)
+internal class MfaWireRequest(
+    val endpoint: URI,
+    val headers: Map<String, String>,
+    val body: ByteArray,
+    val method: HttpClient.HttpMethod = HttpClient.HttpMethod.POST
+)
 internal class MfaWireResponse(val statusCode: Int, val body: ByteArray)
 internal interface MfaTransport {
     suspend fun send(request: MfaWireRequest): MfaWireResponse
 }
 
-/** Sends each SAS request exactly once through Common's HTTP client. */
+/** Sends each SAS or Graph request exactly once through Common's HTTP client. */
 internal class UrlConnectionMfaTransport(
     private val client: HttpClient = defaultClient(),
     private val requestTimeoutMillis: Long = 45_000
 ) : MfaTransport {
     override suspend fun send(request: MfaWireRequest): MfaWireResponse {
         currentCoroutineContext().ensureActive()
-        MfaEndpointPolicy.service(request.endpoint.toString())
+        if (request.method == HttpClient.HttpMethod.DELETE) {
+            MfaEndpointPolicy.graph(request.endpoint.toString())
+        } else {
+            MfaEndpointPolicy.service(request.endpoint.toString())
+        }
         val url = request.endpoint.toURL()
         val body = request.body.copyOf()
         return withTimeoutOrNull(requestTimeoutMillis) {
-            execute(url, request.headers, body)
+            execute(request.method, url, request.headers, body)
         } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
     }
 
     private suspend fun execute(
-        url: URL, headers: Map<String, String>, body: ByteArray
+        method: HttpClient.HttpMethod, url: URL, headers: Map<String, String>, body: ByteArray
     ): MfaWireResponse =
         suspendCancellableCoroutine { continuation ->
             // Disconnects an in-flight request; a request not yet started is never sent.
@@ -50,7 +59,8 @@ internal class UrlConnectionMfaTransport(
             Dispatchers.IO.asExecutor().execute {
                 CancellationSignal.setForCurrentThread(signal)
                 val result = try {
-                    val response = client.method(HttpClient.HttpMethod.POST, url, headers, body)
+                    // An empty body sends no request content, as Graph DELETE requires.
+                    val response = client.method(method, url, headers, body.takeIf { it.isNotEmpty() })
                     Result.success(MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8)))
                 } catch (_: Exception) {
                     Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
@@ -167,6 +177,17 @@ internal class MfaServiceClient(
             MfaXml("needDosPreventer", if (needsDos) "yes" else "no"),
             MfaXml("deviceToken", token), MfaXml("version", appVersion), MfaXml("osVersion", osVersion)
         ))
+
+    /** Sends one Graph DELETE; only HTTP 204 or 404 confirms that the method no longer exists. */
+    suspend fun deleteAuthenticatorMethod(endpoint: URI, accessToken: String) {
+        val requestId = currentCoroutineContext()[MfaCorrelation]?.id ?: UUID.randomUUID().toString()
+        val response = transport.send(MfaWireRequest(endpoint,
+            mapOf("Authorization" to "Bearer $accessToken", "client-request-id" to requestId),
+            ByteArray(0), HttpClient.HttpMethod.DELETE))
+        if (response.statusCode != 204 && response.statusCode != 404) {
+            throw MfaSdkException(MfaErrorCode.SERVICE_REJECTED, response.statusCode.toString())
+        }
+    }
 
     companion object {
         const val NAMESPACE = "http://www.phonefactor.com/PfPaWs"

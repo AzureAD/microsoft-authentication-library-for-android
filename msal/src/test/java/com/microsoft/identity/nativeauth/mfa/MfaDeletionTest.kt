@@ -1,0 +1,278 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT License.
+@file:OptIn(ExperimentalMfaApi::class)
+
+package com.microsoft.identity.nativeauth.mfa
+
+import com.microsoft.identity.client.tokenprovider.TokenProvider
+import com.microsoft.identity.client.tokenprovider.TokenProviderParameters
+import com.microsoft.identity.client.tokenprovider.TokenProviderResult
+import com.microsoft.identity.common.java.net.HttpClient
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.GRAPH_DELETE
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.NEW_TOKEN
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.account
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.auth
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.registration
+import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
+import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
+import com.microsoft.identity.nativeauth.mfa.internal.MfaStoredState
+import com.microsoft.identity.nativeauth.mfa.internal.MfaWireRequest
+import com.microsoft.identity.nativeauth.mfa.internal.MfaWireResponse
+import java.net.URI
+import java.util.Collections
+import java.util.Date
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private const val GRAPH_SCOPE = "https://graph.microsoft.com/UserAuthenticationMethod.ReadWrite"
+private const val OTHER_ID = "44444444-4444-4444-8444-444444444444"
+
+class MfaDeletionTest {
+    @Test
+    fun `confirmed deletion removes only the selected registration after one authorized Graph DELETE`() = runBlocking {
+        for (status in listOf(204, 404)) {
+            val fixture = MfaTestFixture()
+            fixture.graphDelete = { MfaWireResponse(status, byteArrayOf()) }
+            val other = account("other").copy(endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+            val submitted = "55555555-5555-4555-8555-555555555555"
+            val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other),
+                submitted = setOf(submitted)))
+            val manager = fixture.manager(store)
+            val session = manager.handlePushNotification(auth()).single()
+            // Identity comparison is case-insensitive and either Graph scope form is accepted.
+            val provider = Provider { token(tenantId = account().tenantId.uppercase(),
+                scopes = listOf("openid", "UserAuthenticationMethod.ReadWrite")) }
+
+            manager.deleteAuthMethod(account().id, provider)
+
+            val parameters = provider.requests.single()
+            assertEquals("https://login.microsoftonline.com/${account().tenantId}", parameters.authorityUrl)
+            assertEquals(listOf(GRAPH_SCOPE), parameters.scopes)
+            assertEquals("""{"access_token":{"amr":{"essential":true,"values":["ngcmfa"]}}}""",
+                parameters.claimsRequestJson)
+            assertEquals(account().tenantId, parameters.tenantId)
+            assertEquals(account().objectId, parameters.objectId)
+            assertEquals(account().username, parameters.loginHint)
+            assertTrue(parameters.allowsInteraction)
+            val delete = fixture.requests.single { it.method == HttpClient.HttpMethod.DELETE }
+            assertEquals(URI("https://graph.microsoft.com/v1.0/users/${account().objectId}" +
+                "/authentication/microsoftAuthenticatorMethods/${account().id}"), delete.endpoint)
+            assertEquals("Bearer graph-token", delete.headers["Authorization"])
+            assertEquals(parameters.correlationId.toString(), delete.headers["client-request-id"])
+            assertEquals(0, delete.body.size)
+            assertEquals(listOf(other), store.state.accounts)
+            assertEquals(TOKEN, store.state.token)
+            assertEquals(setOf(submitted), store.state.submitted)
+            assertTrue(store.state.routes.isEmpty())
+            assertEquals("INVALID_NOTIFICATION", error { manager.respond(session, MfaAction.Deny) }.errorMessage)
+            assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == "PhoneAppAuthentication" })
+        }
+    }
+
+    @Test
+    fun `polling skips a registration deleted mid-poll and still returns other sessions`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val other = account("other").copy(dosPreventer = "other",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
+        val polling = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        fixture.intercept = { operation, fields ->
+            if (operation == "PhoneAppCheckForAuthentication") {
+                val deleted = fields.value("dosPreventer") == account().dosPreventer
+                fixture.fetchedAccount = if (deleted) account() else other
+                if (deleted) {
+                    polling.complete(Unit)
+                    resume.await()
+                }
+            }
+            null
+        }
+        val pull = async { manager.pullPendingNotifications() }
+        polling.await()
+        manager.deleteAuthMethod(account().id, Provider { token() })
+        resume.complete(Unit)
+        assertEquals(listOf(other.id), pull.await().map { it.registrationId })
+    }
+
+    @Test
+    fun `provider errors propagate unchanged through both APIs without a Graph request`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val failure = Exception("Host sign-in failure")
+        assertSame(failure, runCatching {
+            manager.deleteAuthMethod(account().id, Provider { throw failure })
+        }.exceptionOrNull())
+
+        val delivered = CompletableDeferred<Exception>()
+        manager.deleteAuthMethod(account().id, TokenProvider.from { _, callback ->
+            callback.onError(failure)
+            null
+        }, object : MfaCallback<Void?> {
+            override fun onSuccess(result: Void?) {
+                delivered.completeExceptionally(AssertionError("Unexpected success"))
+            }
+
+            override fun onError(exception: Exception) {
+                delivered.complete(exception)
+            }
+        })
+        assertSame(failure, withTimeout(5_000) { delivered.await() })
+        assertTrue(fixture.requests.isEmpty())
+        assertEquals(listOf(account()), store.state.accounts)
+    }
+
+    @Test
+    fun `mismatched or unusable token results are rejected before Graph`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        for (result in listOf(token(tenantId = OTHER_ID), token(objectId = OTHER_ID))) {
+            assertTrue(error { manager.deleteAuthMethod(account().id, Provider { result }) }
+                .isUserSignedInWithMismatchedAccount())
+        }
+        for (result in listOf(token(expiresOn = null), token(expiresOn = Date(System.currentTimeMillis() - 1)),
+            token(scheme = "PoP"), token(scopes = listOf("User.Read")), token(accessToken = ""),
+            token(accessToken = "graph token"))) {
+            assertEquals("INVALID_TOKEN", error { manager.deleteAuthMethod(account().id, Provider { result }) }
+                .also { assertTrue(it.isGeneralError()) }.errorMessage)
+        }
+        assertTrue(fixture.requests.isEmpty())
+        assertEquals(listOf(account()), store.state.accounts)
+    }
+
+    @Test
+    fun `unknown or unsafe registrations fail before token acquisition`() = runBlocking {
+        val provider = Provider { token() }
+        val fixture = MfaTestFixture()
+        assertTrue(error { fixture.manager(registeredStore()).deleteAuthMethod("missing", provider) }
+            .isRegistrationNotFound())
+        for (unsafe in listOf(account().copy(id = "../me"), account().copy(tenantId = "contoso.example"))) {
+            val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(unsafe)))
+            assertTrue(error { fixture.manager(store).deleteAuthMethod(unsafe.id, provider) }.isGeneralError())
+        }
+        assertTrue(provider.requests.isEmpty())
+        assertTrue(fixture.requests.isEmpty())
+    }
+
+    @Test
+    fun `rejected or uncertain Graph outcomes retain the registration until a retry confirms 404`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val provider = Provider { token() }
+        for (outcome in listOf<suspend (MfaWireRequest) -> MfaWireResponse>(
+            { MfaWireResponse(403, byteArrayOf()) },
+            { throw MfaProtocolException(MfaErrorCode.TRANSPORT_FAILURE) }
+        )) {
+            fixture.graphDelete = outcome
+            assertTrue(error { manager.deleteAuthMethod(account().id, provider) }.isGeneralError())
+            assertEquals(listOf(account()), store.state.accounts)
+        }
+        fixture.graphDelete = { MfaWireResponse(404, byteArrayOf()) }
+        manager.deleteAuthMethod(account().id, provider)
+        assertTrue(store.state.accounts.isEmpty())
+        assertEquals(3, fixture.requests.count { it.method == HttpClient.HttpMethod.DELETE })
+    }
+
+    @Test
+    fun `decisions remain available during acquisition but an in-flight decision blocks submission`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val acquiring = CompletableDeferred<Unit>()
+        val signedIn = CompletableDeferred<Unit>()
+        val deletion = async {
+            runCatching {
+                manager.deleteAuthMethod(account().id, Provider {
+                    acquiring.complete(Unit)
+                    signedIn.await()
+                    token()
+                })
+            }.exceptionOrNull()
+        }
+        acquiring.await()
+        val decided = CompletableDeferred<Unit>()
+        val acknowledge = CompletableDeferred<Unit>()
+        fixture.intercept = { operation, _ ->
+            if (operation == "PhoneAppAuthenticationResult") {
+                decided.complete(Unit)
+                acknowledge.await()
+            }
+            null
+        }
+        val session = manager.handlePushNotification(auth()).single()
+        val decision = async { manager.respond(session, MfaAction.Deny) }
+        decided.await()
+        signedIn.complete(Unit)
+        assertEquals("OPERATION_IN_PROGRESS", (deletion.await() as MfaSdkException).errorMessage)
+        acknowledge.complete(Unit)
+        assertEquals(MfaDecision.DENIED, decision.await())
+        assertTrue(fixture.requests.none { it.method == HttpClient.HttpMethod.DELETE })
+        assertEquals(listOf(account()), store.state.accounts)
+    }
+
+    @Test
+    fun `submitted deletion blocks conflicting work and finishes cleanup after cancellation`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val session = manager.handlePushNotification(auth()).single()
+        val release = CompletableDeferred<Unit>()
+        fixture.graphDelete = {
+            release.await()
+            MfaWireResponse(204, byteArrayOf())
+        }
+        val deletion = async { manager.deleteAuthMethod(account().id, Provider { token() }) }
+        fixture.await(GRAPH_DELETE)
+        for (conflict in listOf<suspend () -> Any?>(
+            { manager.respond(session, MfaAction.Deny) },
+            { manager.registerAuthMethod(registration()) },
+            { manager.updatePushRegistration(NEW_TOKEN) },
+            { manager.deleteAuthMethod(account().id, Provider { token() }) }
+        )) {
+            assertEquals("OPERATION_IN_PROGRESS", error { conflict() }.errorMessage)
+        }
+        deletion.cancel()
+        release.complete(Unit)
+        deletion.join()
+        assertTrue(store.state.accounts.isEmpty())
+        assertEquals(1, fixture.requests.count { it.method == HttpClient.HttpMethod.DELETE })
+    }
+
+    private class Provider(private val result: suspend () -> TokenProviderResult) : TokenProvider {
+        val requests: MutableList<TokenProviderParameters> = Collections.synchronizedList(mutableListOf())
+
+        override suspend fun getAccessToken(parameters: TokenProviderParameters): TokenProviderResult {
+            requests.add(parameters)
+            return result()
+        }
+    }
+
+    private fun token(
+        accessToken: String = "graph-token",
+        expiresOn: Date? = Date(System.currentTimeMillis() + 3_600_000),
+        scopes: List<String> = listOf(GRAPH_SCOPE),
+        tenantId: String = account().tenantId,
+        objectId: String = account().objectId,
+        scheme: String = "Bearer"
+    ) = TokenProviderResult(accessToken, expiresOn, scopes, tenantId, objectId, scheme)
+
+    private fun registeredStore() = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account())))
+
+    private suspend fun error(block: suspend () -> Any?): MfaSdkException {
+        val result = runCatching { block() }.exceptionOrNull()
+        assertTrue("Expected a sanitized MFA failure, got $result", result is MfaSdkException)
+        assertNull(result?.cause)
+        return result as MfaSdkException
+    }
+}

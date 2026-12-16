@@ -24,7 +24,7 @@ fun interface MfaOperation {
     /**
      * Requests cooperative cancellation. Thread-safe, idempotent and non-blocking.
      *
-     * Cancellation does not undo remote mutations. Required
+     * Cancellation does not undo remote mutations or guarantee that token-provider UI closes. Required
      * consistency cleanup finishes before cancellation is reported; a cleanup timeout is not success
      * and must retain recovery state.
      *
