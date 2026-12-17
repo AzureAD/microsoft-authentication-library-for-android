@@ -331,7 +331,7 @@ internal class MfaEngine(
         val accounts = mutex.withLock { load().accounts }
         val found = accounts.mapNotNull { account ->
             try {
-                discover(account.id)
+                discover(account.id, expectedEnrollmentRevision = account.enrollmentRevision)
             } catch (error: MfaProtocolException) {
                 // A registration deleted or re-enrolled while polling has no sessions; others are still returned.
                 val current = mutex.withLock { load().accounts.any { it.id == account.id &&
@@ -339,16 +339,17 @@ internal class MfaEngine(
                 if (current) throw error else null
             }
         }
-        // Omit sessions invalidated by a deletion or re-enrollment that finished during the poll.
-        return mutex.withLock { found.filter { it !in invalidatedSessions } }.distinctBy { it.guid }
+        // A session may have been answered, deleted or replaced while polling another registration.
+        return mutex.withLock { found.filter { sessions[it.guid]?.publicValue === it } }.distinctBy { it.guid }
     }
 
     private suspend fun discover(
-        accountId: String, guid: String = "", pushEndpoint: URI? = null
+        accountId: String, guid: String = "", pushEndpoint: URI? = null, expectedEnrollmentRevision: Long? = null
     ): MfaAuthSession? {
         // Start each refresh with the latest registration, before discovery reveals the GUID.
         val (account, revision) = mutex.withLock {
             val account = load().accounts.singleOrNull { it.id == accountId } ?: return null
+            if (expectedEnrollmentRevision != null && account.enrollmentRevision != expectedEnrollmentRevision) return null
             account to ++refreshSequence
         }
         val response = client.phoneApp("PhoneAppCheckForAuthentication",

@@ -20,6 +20,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaStoredState
 import com.microsoft.identity.nativeauth.mfa.internal.MfaWireRequest
 import com.microsoft.identity.nativeauth.mfa.internal.MfaWireResponse
+import com.microsoft.identity.nativeauth.mfa.internal.MfaXml
 import java.net.URI
 import java.util.Collections
 import java.util.Date
@@ -163,6 +164,40 @@ class MfaDeletionTest {
             resume.complete(Unit)
         }
         assertEquals(listOf(other.id), withTimeout(5_000) { pull.await() }.map { it.registrationId })
+    }
+
+    @Test
+    fun `polling skips a registration replaced before its turn`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val first = account("first").copy(dosPreventer = "first",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, account()))))
+        fixture.intercept = { operation, fields ->
+            if (operation == "ActivateNew") manager.handlePushNotification(validation())
+            if (operation == "PhoneAppCheckForAuthentication" && fields.value("dosPreventer") == first.dosPreventer) {
+                manager.registerAuthMethod(registration())
+                fixture.phone(operation, listOf(MfaXml("checkForAuthenticationResult", "101")))
+            } else null
+        }
+        assertTrue(manager.pullPendingNotifications().isEmpty())
+        assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == "PhoneAppCheckForAuthentication" })
+    }
+
+    @Test
+    fun `polling omits a session answered then deleted while checking another registration`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val other = account("other").copy(dosPreventer = "other",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
+        val session = manager.handlePushNotification(auth()).single()
+        fixture.intercept = { operation, fields ->
+            if (operation == "PhoneAppCheckForAuthentication" && fields.value("dosPreventer") == other.dosPreventer) {
+                assertEquals(MfaDecision.DENIED, manager.respond(session, MfaAction.Deny))
+                manager.deleteAuthMethod(account().id, Provider { token() })
+                fixture.phone(operation, listOf(MfaXml("checkForAuthenticationResult", "101")))
+            } else null
+        }
+        assertTrue(manager.pullPendingNotifications().isEmpty())
     }
 
     @Test
