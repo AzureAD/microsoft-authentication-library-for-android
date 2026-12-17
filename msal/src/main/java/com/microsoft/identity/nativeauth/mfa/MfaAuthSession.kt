@@ -10,7 +10,8 @@ import java.util.Collections
  *
  * Every returned session supports approval and denial, subject to service validation and session
  * validity. Unsupported policy fails retrieval rather than producing a partially actionable session.
- * The expected matching number is never exposed.
+ * A standard number-matching challenge must contain all three entropy values. An incomplete
+ * challenge never yields a session for ordinary approval. The expected matching number is never exposed.
  *
  * Warning: This API is experimental. It may be changed in the future without notice.
  * Do not use in production applications.

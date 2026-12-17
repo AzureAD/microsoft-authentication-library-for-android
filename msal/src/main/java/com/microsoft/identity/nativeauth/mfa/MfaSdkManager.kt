@@ -3,33 +3,46 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
+import android.app.ActivityManager
+import android.app.Application
 import android.content.Context
-import java.util.UUID
-import kotlin.coroutines.coroutineContext
-import kotlinx.coroutines.ensureActive
+import android.os.Build
+import android.os.Process
+import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
+import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
+import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
+import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
+import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
+import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
+import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
 /**
- * Proposed API for registering MFA accounts and responding to sign-in requests.
+ * Registers MFA accounts and responds to sign-in requests using the hosting app's push delivery.
  *
- * API review only: all six operations throw [MfaSdkException] with
- * [MfaSdkException.isGeneralError] and "MFA API is not implemented." An already-cancelled coroutine
- * instead propagates its cancellation unchanged. No networking, storage, parsing, push handling,
- * token acquisition or UI is implemented. Method documentation describes the intended contract.
+ * Uses encrypted, application-private storage and trusted commercial-cloud service endpoints.
+ * The host owns FCM registration, notification delivery and user interaction. A validation-only
+ * service response is not a successful workflow. No Graph deletion or token acquisition is provided.
+ * A failed storage commit disables further stateful work on this manager for the process lifetime:
+ * the on-disk state may have advanced, and continuing from a cached snapshot is unsafe.
  *
- * SDK-originated errors use the same five classifiers across operations. Cancellation remains
+ * SDK-originated errors use the same six classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
- * Use [getInstance] from both UI and push-service components in the same process.
+ * Run all MFA operations in the application's manifest-declared default process. If a push
+ * service runs in another process, forward the notification or token to the default process
+ * instead of calling this SDK there. A non-owner or unidentified process gets a general
+ * [MfaSdkException] before MFA storage or the network is accessed.
+ * Use [getInstance] from both UI and push-service components in the default process.
  *
  * Warning: This API is experimental. It may be changed in the future without notice.
  * Do not use in production applications.
  */
-@Suppress("UNUSED_PARAMETER")
 @ExperimentalMfaApi
-class MfaSdkManager private constructor() {
+class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
+    private val engine by lazy(engineProvider)
     /**
      * Supplies the current raw FCM token without requesting notification permission or enrolling.
      *
-     * Intended behavior: persist the token, then update existing registrations sequentially using
+     * Persists the token, then updates existing registrations sequentially using
      * push validation without reenrollment. Accounts already using the token are skipped; with no
      * updates needed, no service call is made. Forward validation notifications to
      * [handlePushNotification] while this operation is pending.
@@ -37,22 +50,29 @@ class MfaSdkManager private constructor() {
      * Success requires validation and local persistence for every affected account. Failure stops
      * remaining work without rolling back completed accounts; the latest token may already be stored.
      * Uncertain submitted updates require service-defined recovery, not automatic replay or a promise
-     * of resumability after process restart.
+     * of resumability after process restart. Later calls can still update untouched accounts whose
+     * validation pushes are distinguishable, but cannot report success while any update is unresolved.
+     * Supplying the old token does not resolve an uncertain update.
+     * A validation handler already in flight can persist a confirmed update after its
+     * initiating caller has stopped waiting.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param deviceToken Opaque raw FCM token. Never log it.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If validation, rotation or persistence fails.
      */
-    suspend fun updatePushRegistration(deviceToken: String): Unit = notImplemented()
+    suspend fun updatePushRegistration(deviceToken: String): Unit =
+        mfaOperation { engine.updatePushRegistration(deviceToken) }
 
     /**
      * Registers an account from decoded QR text or manual activation details.
      *
-     * Intended behavior: first await [updatePushRegistration]. Validate and normalize the activation
-     * input; begin activation and process validation pushes concurrently through
-     * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account,
-     * then confirm with the service and persist locally before returning display metadata.
+     * First await [updatePushRegistration]. Validates and normalizes the activation
+     * input; begins activation and processes validation pushes concurrently through
+     * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
+     * the notification tenant ID (if supplied), then confirm with the service and persist locally
+     * before returning display metadata. If SAS reuses the ID for the same account, replace its
+     * credentials and invalidate that registration's outstanding local sessions.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost
      * confirmation responses and local-save failures may leave an activated remote method.
@@ -62,69 +82,73 @@ class MfaSdkManager private constructor() {
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param registrationParameters Activation material. Never log it.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If input, enrollment, confirmation or persistence fails.
      */
     suspend fun registerAuthMethod(
         registrationParameters: MfaRegistrationParameters
-    ): MfaRegistrationResult = notImplemented()
+    ): MfaRegistrationResult = mfaOperation { engine.register(registrationParameters) }
 
     /**
      * Lists confirmed, locally stored registrations without querying the service.
      *
-     * Intended behavior: return an empty list when none exist and exclude pending enrollment.
+     * Returns an empty list when none exist and excludes pending enrollment.
      * Listing does not detect server-side removal or prove current validity.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If local storage cannot be read.
      */
-    suspend fun registeredAuthMethods(): List<MfaRegistrationResult> = notImplemented()
+    suspend fun registeredAuthMethods(): List<MfaRegistrationResult> =
+        mfaOperation { engine.registrations() }
 
     /**
      * Handles an FCM data message without presenting UI or submitting a user decision.
      *
-     * Intended behavior: validate recognized MFA fields and their account/pending-operation context.
-     * Authentication notifications retrieve sessions; enrollment/token-update validation completes
-     * the corresponding pending operation and returns no sessions. Forward validation pushes even
-     * while registration or token update is pending. Unrelated notifications return an empty list
-     * without a service call; malformed or mismatched MFA input throws rather than appearing empty.
+     * Validates recognized MFA fields and their account/pending-operation context.
+     * Authentication notifications retrieve sessions from the service on every delivery.
+     * Forward validation pushes while registration or token update is pending. They complete
+     * the corresponding operation and return no sessions. Unrelated notifications return an empty
+     * list without a service call; malformed or mismatched MFA input throws instead.
      *
      * Returned sessions support both approval and denial; unsupported policy fails retrieval.
      * On delivery, pass the FCM data map. For each returned session, copy its entire
      * [MfaAuthSession.notificationData] into a request-specific, explicit, immutable `PendingIntent`.
-     * On tap, pass that map unchanged to this method on the current
-     * manager to retrieve that request if still pending, even after process death. Handle validation
-     * pushes only on delivery. Neither delivery nor a tap submits a decision.
+     * On tap, pass that map unchanged to this method on the current manager to retrieve that
+     * request if still pending, even after process death. Handle validation pushes only on
+     * delivery. Neither delivery nor a tap submits a decision.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param payload FCM data on delivery or SDK-issued notification data on tap. Never log it.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If recognized input, association, policy or service validation fails.
      */
     suspend fun handlePushNotification(payload: Map<String, String>): List<MfaAuthSession> =
-        notImplemented()
+        mfaOperation { engine.handlePush(payload) }
 
     /**
      * Retrieves pending sessions, deduplicated by GUID, for locally registered accounts.
      *
-     * Intended behavior: no accounts means no service calls. An account check/fetch failure or
-     * unsupported policy throws instead of returning misleading empty or partial results.
+     * No accounts means no service calls. A no-pending result skips only that account.
+     * An account check/fetch failure or unsupported policy throws instead of returning misleading
+     * empty or partial results.
+     * Polling refreshes known requests without replacing the session objects issued by this manager.
      * Every returned session supports approval and denial, subject to current service validation.
      * Retain the original session for [respond]; the host owns presentation.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If any account check, session fetch or policy validation fails.
      */
-    suspend fun pullPendingNotifications(): List<MfaAuthSession> = notImplemented()
+    suspend fun pullPendingNotifications(): List<MfaAuthSession> = mfaOperation { engine.pull() }
 
     /**
      * Submits an explicit approval or denial and returns only its service-acknowledged decision.
      *
-     * Intended behavior: require the original session issued by this manager and reject submitted or
+     * Requires the original session issued by this manager and rejects submitted or
      * completed sessions. Validate a required matching number before submission; missing input never
      * downgrades approval. Ordinary approval requires authoritative policy and backend support.
-     * Denial requires no number. Unsupported policies fail retrieval rather than yielding deny-only
+     * Ordinary approval is currently unsupported and fails session retrieval. Denial requires no
+     * number. Unsupported policies fail retrieval rather than yielding deny-only
      * sessions, and revalidation must fail before submission if support is no longer established.
      *
      * Persist replay protection before submission. After an uncertain failure or cancellation, keep
@@ -138,9 +162,10 @@ class MfaSdkManager private constructor() {
      * @param session Exact object returned by this manager, including one retrieved on tap.
      * Do not persist or reconstruct it.
      * @param action Explicit user choice; never log a supplied matching number.
-     * @throws MfaSdkException Always a general not-implemented error in this review stub.
+     * @throws MfaSdkException If the session, number, policy or service acknowledgment is invalid.
      */
-    suspend fun respond(session: MfaAuthSession, action: MfaAction): MfaDecision = notImplemented()
+    suspend fun respond(session: MfaAuthSession, action: MfaAction): MfaDecision =
+        mfaOperation { engine.respond(session, action) }
 
     /**
      * Java variant of [updatePushRegistration]; completion follows [MfaCallback]'s background contract.
@@ -203,29 +228,51 @@ class MfaSdkManager private constructor() {
         callback: MfaCallback<MfaDecision>
     ): MfaOperation = launchMfaOperation(callback) { respond(session, action) }
 
-    private suspend fun notImplemented(): Nothing {
-        coroutineContext.ensureActive()
-        throw MfaSdkException.create(
-            MfaErrorType.GENERAL_ERROR,
-            "MFA API is not implemented.",
-            UUID.randomUUID().toString()
-        )
-    }
-
     /** Factory for the hosting application's manager. */
     companion object {
-        private val instance = MfaSdkManager()
+        private val instances = HashMap<String, MfaSdkManager>()
 
         /**
-         * Returns the same manager to all callers in the current app process, including concurrent
-         * callers. Separate processes do not share it, and process death discards in-memory state.
+         * Returns the process-wide manager for the hosting application. Only the application context
+         * is retained; the first operation checks process ownership before initializing storage
+         * or service clients.
          *
          * Warning: This API is experimental. It may be changed in the future without notice.
          * Do not use in production applications.
-         * @param context Any host app context, including an Activity or Service. This API-review
-         * stub retains no context and initializes no services.
+         * @param context Any host app context, including an Activity or Service.
          */
         @JvmStatic
-        fun getInstance(context: Context): MfaSdkManager = instance
+        fun getInstance(context: Context): MfaSdkManager {
+            val app = context.applicationContext
+            return synchronized(instances) {
+                instances.getOrPut(app.packageName) {
+                    MfaSdkManager {
+                        requireDefaultAppProcess(app)
+                        @Suppress("DEPRECATION")
+                        val info = app.packageManager.getPackageInfo(app.packageName, 0)
+                        @Suppress("DEPRECATION")
+                        val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
+                        MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
+                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
+                                Build.VERSION.RELEASE, Build.MODEL))
+                    }
+                }
+            }
+        }
+
+        private fun requireDefaultAppProcess(app: Context) {
+            val current = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                Application.getProcessName()
+            } else {
+                val pid = Process.myPid()
+                app.getSystemService(ActivityManager::class.java)?.runningAppProcesses
+                    ?.firstOrNull { it.pid == pid }?.processName
+            }
+            requireMfa(!current.isNullOrBlank() && current == app.applicationInfo.processName,
+                MfaErrorCode.DEFAULT_APP_PROCESS_REQUIRED)
+        }
+
+        @JvmSynthetic
+        internal fun create(engine: MfaEngine): MfaSdkManager = MfaSdkManager { engine }
     }
 }

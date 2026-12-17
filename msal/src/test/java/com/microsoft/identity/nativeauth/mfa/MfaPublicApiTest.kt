@@ -21,13 +21,17 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
-import org.mockito.Mockito.verifyNoInteractions
+import org.mockito.Mockito.`when`
 
 class MfaPublicApiTest {
     @Test
     fun `UI and service callers get the same manager`() {
         val uiContext = mock(android.app.Activity::class.java)
         val serviceContext = mock(android.app.Service::class.java)
+        val app = mock(Context::class.java)
+        `when`(app.packageName).thenReturn("test.app")
+        `when`(uiContext.applicationContext).thenReturn(app)
+        `when`(serviceContext.applicationContext).thenReturn(app)
         assertSame(MfaSdkManager.getInstance(uiContext), MfaSdkManager.getInstance(serviceContext))
     }
 
@@ -94,24 +98,22 @@ class MfaPublicApiTest {
     }
 
     @Test
-    fun `review operations fail without initializing Android`() = runBlocking {
-        val context = mock(Context::class.java)
-        val manager = MfaSdkManager.getInstance(context)
+    fun `invalid operations return sanitized correlated SDK errors`() = runBlocking {
+        val manager = MfaTestFixture().manager()
         val correlationIds = mutableSetOf<String>()
 
-        for ((name, operation) in operations(manager)) {
+        for ((name, operation) in operations(manager).filterNot {
+            it.first in setOf("updatePushRegistration", "registeredAuthMethods",
+                "handlePushNotification", "pullPendingNotifications")
+        }) {
             val failure = runCatching { operation() }.exceptionOrNull()
             assertTrue("$name must fail with an MFA error", failure is MfaSdkException)
             val error = failure as MfaSdkException
-            assertTrue("$name must not suggest recovery", error.isGeneralError())
-            assertEquals("MFA API is not implemented.", error.errorMessage)
             assertEquals(error.errorMessage, error.message)
             assertNull(error.cause)
             assertEquals(error.correlationId, UUID.fromString(error.correlationId).toString())
             assertTrue("$name must get a new operation ID", correlationIds.add(error.correlationId))
         }
-
-        verifyNoInteractions(context)
     }
 
     @Test
@@ -121,6 +123,7 @@ class MfaPublicApiTest {
             MfaErrorType.REGISTRATION_NOT_FOUND to MfaSdkException::isRegistrationNotFound,
             MfaErrorType.INVALID_CHALLENGE to MfaSdkException::isInvalidChallenge,
             MfaErrorType.INVALID_CODE to MfaSdkException::isInvalidCode,
+            MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT to MfaSdkException::isUserSignedInWithMismatchedAccount,
             MfaErrorType.GENERAL_ERROR to MfaSdkException::isGeneralError
         )
 
@@ -133,7 +136,7 @@ class MfaPublicApiTest {
 
     @Test
     fun `cancelled operations preserve cancellation instead of reporting an SDK error`() {
-        val manager = MfaSdkManager.getInstance(mock(Context::class.java))
+        val manager = MfaTestFixture().manager()
         for ((name, operation) in operations(manager)) {
             val cancellation = CancellationException("Host cancellation")
             val job = Job().apply { cancel(cancellation) }
