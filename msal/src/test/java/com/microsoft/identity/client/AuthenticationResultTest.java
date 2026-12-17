@@ -22,12 +22,14 @@
 //  THE SOFTWARE.
 package com.microsoft.identity.client;
 
+import com.microsoft.identity.client.exception.MsalClientException;
 import com.microsoft.identity.client.tokenprovider.TokenProviderResult;
 import com.microsoft.identity.common.java.cache.CacheRecord;
 import com.microsoft.identity.common.java.cache.ICacheRecord;
 import com.microsoft.identity.common.java.dto.AccessTokenRecord;
 import com.microsoft.identity.common.java.dto.AccountRecord;
 import com.microsoft.identity.common.java.dto.IdTokenRecord;
+import com.microsoft.identity.common.java.util.SchemaUtil;
 import com.microsoft.identity.internal.testutils.mocks.MockTokenCreator;
 
 import org.junit.Assert;
@@ -67,43 +69,48 @@ public class AuthenticationResultTest {
     }
 
     @Test
-    public void tokenProviderUsesTheAcquiredTokenEnvironmentNotTheAccountEnvironment() throws Exception {
-        final ICacheRecord original = mCacheRecords.get(0);
-        original.getAccount().setRealm(MockTokenCreator.MOCK_TENANT_ID_VALUE);
-        original.getAccount().setEnvironment("login.microsoftonline.com");
-        final AccessTokenRecord token = new AccessTokenRecord();
-        token.setEnvironment("login.microsoftonline.us");
-        token.setSecret("test-token");
-        token.setAccessTokenType("Bearer");
-        token.setExpiresOn("3600");
-        token.setTarget("UserAuthenticationMethod.ReadWrite");
-        mCacheRecords.set(0, CacheRecord.builder().account(original.getAccount())
-                .idToken(original.getIdToken()).accessToken(token).build());
+    public void tokenProviderMapsTheTokensGuestRecordWithoutAnIdToken() throws Exception {
+        final String homeTenant = MockTokenCreator.MOCK_TENANT_ID_VALUE;
+        final String guestTenant = "44444444-4444-4444-8444-444444444444";
+        final AccountRecord home = account("home-object", homeTenant, "home-object." + homeTenant);
+        final AccountRecord guest = account("guest-object", guestTenant, home.getHomeAccountId());
+        mCacheRecords.clear();
+        mCacheRecords.add(CacheRecord.builder().account(guest).accessToken(graphToken()).build());
+        mCacheRecords.add(CacheRecord.builder().account(home).build());
 
-        final TokenProviderResult result = TokenProviderResult.from(new AuthenticationResult(mCacheRecords, null));
-        Assert.assertEquals(MockTokenCreator.MOCK_OBJECT_ID_VALUE, result.getObjectId());
-        Assert.assertEquals("login.microsoftonline.us", result.getAuthorityHost());
+        final TokenProviderResult mapped = TokenProviderResult.from(new AuthenticationResult(mCacheRecords, null));
+        Assert.assertEquals(guestTenant, mapped.getTenantId());
+        Assert.assertEquals("guest-object", mapped.getObjectId());
+        Assert.assertEquals("login.microsoftonline.us", mapped.getAuthorityHost());
     }
 
     @Test
-    public void tokenProviderMapsHomeAccountRestoredWithoutAnIdToken() throws Exception {
+    public void tokenProviderRejectsARecordWithoutAnObjectId() {
+        for (final String objectId : new String[]{"", " ", SchemaUtil.MISSING_FROM_THE_TOKEN_RESPONSE}) {
+            final AccountRecord record = account(objectId, MockTokenCreator.MOCK_TENANT_ID_VALUE, "home");
+            mCacheRecords.set(0, CacheRecord.builder().account(record).accessToken(graphToken()).build());
+            final AuthenticationResult result = new AuthenticationResult(mCacheRecords, null);
+            Assert.assertThrows(MsalClientException.class, () -> TokenProviderResult.from(result));
+        }
+    }
+
+    private static AccountRecord account(final String objectId, final String tenantId, final String homeAccountId) {
         final AccountRecord account = new AccountRecord();
-        account.setLocalAccountId(MockTokenCreator.MOCK_OBJECT_ID_VALUE);
-        account.setRealm(MockTokenCreator.MOCK_TENANT_ID_VALUE);
-        account.setHomeAccountId(account.getLocalAccountId() + "." + account.getRealm());
+        account.setLocalAccountId(objectId);
+        account.setRealm(tenantId);
+        account.setHomeAccountId(homeAccountId);
+        account.setEnvironment("login.microsoftonline.com");
+        return account;
+    }
+
+    private static AccessTokenRecord graphToken() {
         final AccessTokenRecord token = new AccessTokenRecord();
-        token.setEnvironment("login.windows.net");
+        token.setEnvironment("login.microsoftonline.us");
         token.setAccessTokenType("Bearer");
         token.setTarget("UserAuthenticationMethod.ReadWrite");
         token.setSecret("test-token");
         token.setExpiresOn("3600");
-        mCacheRecords.set(0, CacheRecord.builder().account(account).accessToken(token).build());
-
-        final AuthenticationResult restored = new AuthenticationResult(mCacheRecords, null);
-        Assert.assertNull(restored.getAccount().getClaims());
-        final TokenProviderResult mapped = TokenProviderResult.from(restored);
-        Assert.assertEquals(account.getLocalAccountId(), mapped.getObjectId());
-        Assert.assertEquals(account.getRealm(), mapped.getTenantId());
+        return token;
     }
 
     @Test

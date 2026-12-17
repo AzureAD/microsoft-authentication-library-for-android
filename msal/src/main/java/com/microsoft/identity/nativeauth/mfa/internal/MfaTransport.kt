@@ -8,6 +8,7 @@ import com.microsoft.identity.common.java.net.NoRetryPolicy
 import com.microsoft.identity.common.java.net.UrlConnectionHttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.net.URI
+import java.net.URL
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
@@ -29,43 +30,45 @@ internal interface MfaTransport {
     suspend fun send(request: MfaWireRequest): MfaWireResponse
 }
 
-internal class MfaHttpTransport(
+/** Sends each SAS POST or Graph DELETE exactly once through Common's HTTP client. */
+internal class UrlConnectionMfaTransport(
     private val client: HttpClient = defaultClient(),
     private val requestTimeoutMillis: Long = 45_000,
-    private val graphClient: () -> HttpClient = { defaultGraphClient }
+    private val graphClient: HttpClient = defaultGraphClient()
 ) : MfaTransport {
-    override suspend fun send(request: MfaWireRequest): MfaWireResponse = withTimeoutOrNull(requestTimeoutMillis) {
+    override suspend fun send(request: MfaWireRequest): MfaWireResponse {
         currentCoroutineContext().ensureActive()
         val isDelete = request.method == HttpClient.HttpMethod.DELETE
-        val url = if (isDelete) {
+        if (isDelete) {
             requireMfa(request.body.isEmpty())
-            MfaEndpointPolicy.graph(request.endpoint.toString()).toURL()
+            MfaEndpointPolicy.graph(request.endpoint.toString())
         } else {
-            MfaEndpointPolicy.service(request.endpoint.toString()).toURL()
+            MfaEndpointPolicy.service(request.endpoint.toString())
         }
+        val url = request.endpoint.toURL()
         // Common needs a non-null body to enable fixed-length streaming, even for an empty DELETE.
         val body = request.body.copyOf()
-        val signal = CancellationSignal()
-        execute(signal) {
-            CancellationSignal.setForCurrentThread(signal)
-            try {
-                val http = if (isDelete) graphClient() else client
-                val response = http.method(request.method, url, request.headers, body)
-                MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8))
-            } finally {
-                CancellationSignal.clearCurrentThread()
-            }
-        }
-    } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
+        return withTimeoutOrNull(requestTimeoutMillis) {
+            execute(if (isDelete) graphClient else client, request.method, url, request.headers, body)
+        } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
+    }
 
-    private suspend fun execute(signal: CancellationSignal, send: () -> MfaWireResponse): MfaWireResponse =
+    private suspend fun execute(
+        http: HttpClient, method: HttpClient.HttpMethod, url: URL, headers: Map<String, String>, body: ByteArray
+    ): MfaWireResponse =
         suspendCancellableCoroutine { continuation ->
+            // Disconnects an in-flight request; a request not yet started is never sent.
+            val signal = CancellationSignal()
             continuation.invokeOnCancellation { signal.cancel() }
             Dispatchers.IO.asExecutor().execute {
+                CancellationSignal.setForCurrentThread(signal)
                 val result = try {
-                    Result.success(send())
+                    val response = http.method(method, url, headers, body)
+                    Result.success(MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8)))
                 } catch (_: Exception) {
                     Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
+                } finally {
+                    CancellationSignal.clearCurrentThread()
                 }
                 if (continuation.isActive) {
                     result.fold(continuation::resume, continuation::resumeWithException)
@@ -74,12 +77,11 @@ internal class MfaHttpTransport(
         }
 
     companion object {
-        val defaultGraphClient: HttpClient by lazy {
-            clientBuilder().redactRequestUrl(true).skipResponseBody(true).build()
-        }
-
         fun defaultClient(): HttpClient = clientBuilder()
             .maxResponseBodyBytes(MfaXml.LIMIT).strictUtf8Decoding(true).build()
+
+        // Graph method URLs contain account identifiers. Only the status is used, so no body limits apply.
+        fun defaultGraphClient(): HttpClient = clientBuilder().redactRequestUrl(true).build()
 
         private fun clientBuilder() = UrlConnectionHttpClient.builder()
             .retryPolicy(NoRetryPolicy())

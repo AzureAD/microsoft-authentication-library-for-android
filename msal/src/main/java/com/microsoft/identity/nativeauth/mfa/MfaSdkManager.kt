@@ -13,7 +13,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
-import com.microsoft.identity.nativeauth.mfa.internal.MfaHttpTransport
+import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
@@ -306,7 +306,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                         @Suppress("DEPRECATION")
                         val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
                         MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
-                            MfaServiceClient(MfaHttpTransport(), app.packageName, version,
+                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
                                 Build.VERSION.RELEASE, Build.MODEL))
                     }
                 }

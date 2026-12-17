@@ -4,9 +4,7 @@
 package com.microsoft.identity.client.tokenprovider
 
 import com.microsoft.identity.client.AuthenticationResult
-import com.microsoft.identity.client.IAccount
 import com.microsoft.identity.client.IAuthenticationResult
-import com.microsoft.identity.client.IMultiTenantAccount
 import com.microsoft.identity.client.exception.MsalClientException
 import com.microsoft.identity.common.java.util.SchemaUtil.MISSING_FROM_THE_TOKEN_RESPONSE
 import com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi
@@ -57,34 +55,25 @@ class TokenProviderResult @JvmOverloads constructor(
     /** Factory for MSAL authentication results. */
     companion object {
         /**
-         * Maps an MSAL result to the account in the token's tenant, including a guest tenant
-         * profile of a multi-tenant account. A home account restored without an ID token can
-         * supply its cached object ID only for a result in its own tenant.
-         * @throws MsalClientException If the result does not identify exactly one authenticated
-         * account in its tenant.
+         * Maps an MSAL result to the account record its token was issued for: the tenant profile of
+         * a home or guest account, with or without an ID token.
+         * @throws MsalClientException If the result is not an MSAL [AuthenticationResult] or its
+         * record lacks a tenant or object ID.
          */
         @JvmStatic
         @Throws(MsalClientException::class)
         fun from(result: IAuthenticationResult): TokenProviderResult {
-            val tenantId = result.tenantId?.takeIf { it.isNotBlank() && it != MISSING_FROM_THE_TOKEN_RESPONSE }
-            val account = result.account
-            val profiles = listOf<IAccount>(account) +
-                (account as? IMultiTenantAccount)?.tenantProfiles?.values.orEmpty()
-            val objectId = profiles.mapNotNull { profile ->
-                val claims = profile.claims
-                val id = when {
-                    claims == null && profile === account && tenantId?.equals(account.tenantId, true) == true -> account.id
-                    claims != null && tenantId?.equals(claims["tid"] as? String, true) == true -> claims["oid"] as? String
-                    else -> null
-                }
-                id?.takeIf { it.isNotBlank() && it != MISSING_FROM_THE_TOKEN_RESPONSE }
-            }.distinct().singleOrNull()
-            if (tenantId == null || objectId == null) {
+            val authorized = result as? AuthenticationResult
+            val tenantId = authorized?.tenantId?.takeIf(::isKnown)
+            val objectId = authorized?.localAccountId?.takeIf(::isKnown)
+            if (authorized == null || tenantId == null || objectId == null) {
                 throw MsalClientException(MsalClientException.UNKNOWN_ERROR,
                     "The authentication result does not identify its authenticated account.")
             }
-            return TokenProviderResult(result.accessToken, result.expiresOn, result.scope.toList(),
-                tenantId, objectId, result.authenticationScheme, (result as? AuthenticationResult)?.accessTokenEnvironment)
+            return TokenProviderResult(authorized.accessToken, authorized.expiresOn, authorized.scope.toList(),
+                tenantId, objectId, authorized.authenticationScheme, authorized.accessTokenEnvironment)
         }
+
+        private fun isKnown(value: String) = value.isNotBlank() && value != MISSING_FROM_THE_TOKEN_RESPONSE
     }
 }
