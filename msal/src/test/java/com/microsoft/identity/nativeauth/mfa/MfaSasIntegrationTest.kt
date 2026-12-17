@@ -107,7 +107,7 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `shared host discovery requests the pushed GUID and ignores unrelated routing`() = runBlocking {
+    fun `shared host discovery uses the pushed GUID and endpoint despite different or empty polling routes`() = runBlocking {
         val fixture = MfaTestFixture()
         val other = account("other").copy(dosPreventer = "other")
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(other, account())))
@@ -118,18 +118,23 @@ class MfaSasIntegrationTest {
             null
         }
         fixture.responseFields = { op, fields ->
-            if (op == "PhoneAppAuthentication" && fixture.fetchedAccount == other) {
+            if (op == "PhoneAppCheckForAuthentication") {
+                val padUrl = if (fixture.fetchedAccount == other) "$HOST/poll?route=other" else ""
+                fields.filterNot { it.name == "padUrl" } + MfaXml("padUrl", padUrl)
+            } else if (op == "PhoneAppAuthentication" && fixture.fetchedAccount == other) {
                 fields.filterNot { it.name == "guid" } + listOf(
                     MfaXml("guid", OTHER_GUID), MfaXml("routingHint", "unrelated"))
             } else fields
         }
-        val session = fixture.manager(store).handlePushNotification(auth()).single()
+        val pushUrl = "https://$HOST/push?route=request"
+        val session = fixture.manager(store).handlePushNotification(auth() + ("url" to pushUrl)).single()
         assertEquals(GUID, session.guid)
         assertEquals(account().id, session.registrationId)
         assertEquals(other, store.state.accounts.first())
         val fetches = fixture.requests.filter { it.headers["x-ms-mac-action"] == "PhoneAppAuthentication" }
         assertEquals(2, fetches.size)
         for (request in fetches) {
+            assertEquals(URI(pushUrl), request.endpoint)
             val context = request.fields().child("phoneAppContext")
             assertEquals(GUID, context.value("guid"))
             assertEquals(MfaProof.validation(account().secret, 1234), context.value("oathCode"))
@@ -352,6 +357,68 @@ class MfaSasIntegrationTest {
             reopened.handlePushNotification(validation(rotation = true))
             rotation.await()
         }
+    }
+
+    @Test
+    fun `reenrollment replaces credentials and invalidates old sessions without clearing replay guards`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val original = account().copy(token = NEW_TOKEN)
+        val other = account("other").copy(dosPreventer = "other-enrollment")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(original, other),
+            submitted = setOf(OTHER_GUID), blockedTokenUpdates = setOf(original.id)))
+        val manager = fixture.manager(store)
+        val check = "PhoneAppCheckForAuthentication"
+        fixture.intercept = { op, fields ->
+            if (op == check && fields.value("dosPreventer") == other.dosPreventer)
+                fixture.phone(check, listOf(MfaXml("checkForAuthenticationResult", "101"))) else null
+        }
+        val oldSession = manager.pullPendingNotifications().single()
+
+        val fetchStarted = CompletableDeferred<Unit>()
+        val releaseFetch = CompletableDeferred<Unit>()
+        val replacement = account().copy(name = "Updated account", dosPreventer = "updated",
+            secret = "JBSWY3DPEHPK3PXP")
+        fixture.activationAccount = replacement
+        // Return a valid old response after confirmation, while the old session is being refreshed.
+        val oldResponse = fixture.intercept
+        fixture.intercept = { op, fields ->
+            when {
+                op == "PhoneAppAuthentication" -> {
+                    fetchStarted.complete(Unit)
+                    releaseFetch.await()
+                    null
+                }
+                op == "ActivateNew" -> {
+                    manager.handlePushNotification(validation())
+                    null
+                }
+                else -> oldResponse(op, fields)
+            }
+        }
+        val lateDecision = async { error { manager.respond(oldSession, MfaAction.Deny) } }
+        try {
+            withTimeout(5_000) { fetchStarted.await() }
+            assertEquals(replacement.display(), manager.registerAuthMethod(registration()))
+            assertEquals(listOf(replacement.display(), other.display()), manager.registeredAuthMethods())
+            assertEquals(replacement.secret, store.state.accounts.first().secret)
+            assertEquals(TOKEN, store.state.accounts.first().token)
+            assertEquals(replacement.dosPreventer, store.state.accounts.first().dosPreventer)
+            assertTrue(store.state.routes.isEmpty())
+            assertEquals(setOf(OTHER_GUID), store.state.submitted)
+            assertEquals(setOf(original.id), store.state.blockedTokenUpdates)
+        } finally {
+            releaseFetch.complete(Unit)
+        }
+        assertTrue(lateDecision.await().isInvalidChallenge())
+        assertTrue(error { manager.respond(oldSession, MfaAction.Deny) }.isInvalidChallenge())
+        assertFalse("PhoneAppAuthenticationResult" in operations(fixture))
+        assertTrue(store.state.routes.isEmpty())
+
+        fixture.fetchedAccount = replacement
+        fixture.intercept = oldResponse
+        val fresh = manager.pullPendingNotifications().single()
+        assertNotSame(oldSession, fresh)
+        assertEquals(replacement.name, fresh.accountName)
     }
 
     @Test
@@ -766,9 +833,10 @@ class MfaSasIntegrationTest {
         fixture.intercept = { op, fields ->
             if (op == check) release.await()
             if (op == check && fields.value("dosPreventer") == second.dosPreventer) {
-                fixture.phone(op, listOf(MfaXml("checkForAuthenticationResult", "1"), MfaXml("padUrl")))
+                fixture.phone(op, listOf(MfaXml("checkForAuthenticationResult", "101"), MfaXml("padUrl")))
             } else null
         }
+
         val poll = async { manager.pullPendingNotifications() }
         try {
             fixture.await(check)
@@ -788,6 +856,31 @@ class MfaSasIntegrationTest {
         assertEquals(NEW_TOKEN, fetch.child("phoneAppContext").value("deviceToken"))
         assertEquals(NEW_TOKEN, nextCheck.value("deviceToken"))
         assertEquals(TOKEN, nextCheck.value("previousDeviceToken"))
+    }
+
+    @Test
+    fun `poll skips SAS InvalidDevice and checks later registrations`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val first = account("empty").copy(dosPreventer = "empty")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, account())))
+        val check = "PhoneAppCheckForAuthentication"
+        fixture.intercept = { op, fields ->
+            if (op == check && fields.value("dosPreventer") == first.dosPreventer)
+                fixture.phone(check, listOf(MfaXml("checkForAuthenticationResult", "101"))) else null
+        }
+        assertEquals(account().id, fixture.manager(store).pullPendingNotifications().single().registrationId)
+        assertEquals(listOf(check, check, "PhoneAppAuthentication"), operations(fixture))
+    }
+
+    @Test
+    fun `successful poll without a usable destination fails instead of returning no sessions`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager(registeredStore())
+        fixture.responseFields = { _, fields ->
+            fields.filterNot { it.name == "padUrl" } + MfaXml("padUrl")
+        }
+        assertTrue(error { manager.pullPendingNotifications() }.isGeneralError())
+        assertEquals(listOf("PhoneAppCheckForAuthentication"), operations(fixture))
     }
 
     @Test

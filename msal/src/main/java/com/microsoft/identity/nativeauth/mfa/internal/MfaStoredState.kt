@@ -56,7 +56,8 @@ internal data class MfaStoredState(
         @SerializedName("replicationScope") val replicationScope: String = "",
         @SerializedName("routingHint") val routingHint: String = "",
         @SerializedName("countryCode") val countryCode: String = "",
-        @SerializedName("tokenUpdateEndpoint") val tokenUpdateEndpoint: String? = null
+        @SerializedName("tokenUpdateEndpoint") val tokenUpdateEndpoint: String? = null,
+        @Transient val enrollmentRevision: Long = 0
     ) {
         override fun toString(): String = "MfaStoredState.Account(<redacted>)"
         fun display() = MfaRegistrationResult(id, name, username)

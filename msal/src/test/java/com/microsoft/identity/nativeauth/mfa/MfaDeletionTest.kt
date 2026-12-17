@@ -14,6 +14,7 @@ import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.account
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.auth
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.registration
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.validation
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaStoredState
@@ -219,6 +220,39 @@ class MfaDeletionTest {
         assertEquals(MfaDecision.DENIED, decision.await())
         assertTrue(fixture.requests.none { it.method == HttpClient.HttpMethod.DELETE })
         assertEquals(listOf(account()), store.state.accounts)
+    }
+
+    @Test
+    fun `reenrollment during token acquisition prevents deletion of the replacement`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val acquiring = CompletableDeferred<Unit>()
+        val signedIn = CompletableDeferred<Unit>()
+        val deletion = async {
+            runCatching {
+                manager.deleteAuthMethod(account().id, Provider {
+                    acquiring.complete(Unit)
+                    signedIn.await()
+                    token()
+                })
+            }.exceptionOrNull()
+        }
+        withTimeout(5_000) { acquiring.await() }
+        val replacement = account().copy(name = "Updated account", dosPreventer = "updated")
+        fixture.activationAccount = replacement
+        fixture.intercept = { operation, _ ->
+            if (operation == "ActivateNew") manager.handlePushNotification(validation())
+            null
+        }
+        try {
+            manager.registerAuthMethod(registration())
+        } finally {
+            signedIn.complete(Unit)
+        }
+        assertTrue(withTimeout(5_000) { deletion.await() } is MfaSdkException)
+        assertEquals(replacement.name, store.state.accounts.single().name)
+        assertTrue(fixture.requests.none { it.method == HttpClient.HttpMethod.DELETE })
     }
 
     @Test

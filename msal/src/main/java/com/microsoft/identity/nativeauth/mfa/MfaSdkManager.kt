@@ -73,7 +73,8 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * input; begins activation and processes validation pushes concurrently through
      * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
      * the notification tenant ID (if supplied), then confirm with the service and persist locally
-     * before returning display metadata.
+     * before returning display metadata. If SAS reuses the ID for the same account, replace its
+     * credentials and invalidate that registration's outstanding local sessions.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost
      * confirmation responses and local-save failures may leave an activated remote method.
@@ -129,8 +130,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
     /**
      * Retrieves pending sessions, deduplicated by GUID, for locally registered accounts.
      *
-     * No accounts means no service calls. An account check/fetch failure or
-     * unsupported policy throws instead of returning misleading empty or partial results.
+     * No accounts means no service calls. A no-pending result skips only that account.
+     * An account check/fetch failure or unsupported policy throws instead of returning misleading
+     * empty or partial results.
      * Polling refreshes known requests without replacing the session objects issued by this manager.
      * Every returned session supports approval and denial, subject to current service validation.
      * Retain the original session for [respond]; the host owns presentation.
