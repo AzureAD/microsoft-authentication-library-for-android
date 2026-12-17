@@ -73,7 +73,9 @@ class MfaDeletionTest {
             assertEquals(TOKEN, store.state.token)
             assertEquals(setOf(submitted), store.state.submitted)
             assertTrue(store.state.routes.isEmpty())
-            assertEquals("INVALID_NOTIFICATION", error { manager.respond(session, MfaAction.Deny) }.errorMessage)
+            val stale = error { manager.respond(session, MfaAction.Deny) }
+            assertEquals("INVALID_SESSION", stale.errorMessage)
+            assertTrue(stale.isInvalidChallenge())
             assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == "PhoneAppAuthentication" })
         }
     }
@@ -143,12 +145,44 @@ class MfaDeletionTest {
         }
         for (result in listOf(token(expiresOn = null), token(expiresOn = Date(System.currentTimeMillis() - 1)),
             token(scheme = "PoP"), token(scopes = listOf("User.Read")), token(accessToken = ""),
-            token(accessToken = "graph token"))) {
+            token(authorityHost = null), token(authorityHost = "login.microsoftonline.us"),
+            token(accessToken = "graph token"), token(accessToken = "a:b"), token(accessToken = "a\"b"),
+            token(accessToken = "a=b"), token(accessToken = "="))) {
             assertEquals("INVALID_TOKEN", error { manager.deleteAuthMethod(account().id, Provider { result }) }
                 .also { assertTrue(it.isGeneralError()) }.errorMessage)
         }
         assertTrue(fixture.requests.isEmpty())
         assertEquals(listOf(account()), store.state.accounts)
+    }
+
+    @Test
+    fun `old fetch cannot publish a session after delete and re-enroll with the same id`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val manager = fixture.manager(store)
+        val fetched = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        fixture.intercept = { operation, _ ->
+            when (operation) {
+                "PhoneAppAuthentication" -> { fetched.complete(Unit); resume.await() }
+                "ActivateNew" -> manager.handlePushNotification(validation())
+            }
+            null
+        }
+        val oldFetch = async { runCatching { manager.handlePushNotification(auth()) } }
+        try {
+            withTimeout(5_000) { fetched.await() }
+            manager.deleteAuthMethod(account().id, Provider {
+                token(accessToken = "azAZ09-._~+/==", authorityHost = "LOGIN.WINDOWS.NET")
+            })
+            manager.registerAuthMethod(registration())
+        } finally {
+            resume.complete(Unit)
+        }
+        val stale = withTimeout(5_000) { oldFetch.await() }.exceptionOrNull() as MfaSdkException
+        assertTrue(stale.isInvalidChallenge())
+        assertTrue(store.state.routes.isEmpty())
+        assertEquals(account().id, manager.handlePushNotification(auth()).single().registrationId)
     }
 
     @Test
@@ -298,8 +332,9 @@ class MfaDeletionTest {
         scopes: List<String> = listOf(GRAPH_SCOPE),
         tenantId: String = account().tenantId,
         objectId: String = account().objectId,
-        scheme: String = "Bearer"
-    ) = TokenProviderResult(accessToken, expiresOn, scopes, tenantId, objectId, scheme)
+        scheme: String = "Bearer",
+        authorityHost: String? = "login.microsoftonline.com"
+    ) = TokenProviderResult(accessToken, expiresOn, scopes, tenantId, objectId, scheme, authorityHost)
 
     private fun registeredStore() = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account())))
 

@@ -22,8 +22,10 @@
 //  THE SOFTWARE.
 package com.microsoft.identity.client;
 
+import com.microsoft.identity.client.tokenprovider.TokenProviderResult;
 import com.microsoft.identity.common.java.cache.CacheRecord;
 import com.microsoft.identity.common.java.cache.ICacheRecord;
+import com.microsoft.identity.common.java.dto.AccessTokenRecord;
 import com.microsoft.identity.common.java.dto.AccountRecord;
 import com.microsoft.identity.common.java.dto.IdTokenRecord;
 import com.microsoft.identity.internal.testutils.mocks.MockTokenCreator;
@@ -62,6 +64,25 @@ public class AuthenticationResultTest {
         cacheRecords.add(cacheRecord.build());
 
         mCacheRecords = cacheRecords;
+    }
+
+    @Test
+    public void tokenProviderUsesTheAcquiredTokenEnvironmentNotTheAccountEnvironment() throws Exception {
+        final ICacheRecord original = mCacheRecords.get(0);
+        original.getAccount().setRealm(MockTokenCreator.MOCK_TENANT_ID_VALUE);
+        original.getAccount().setEnvironment("login.microsoftonline.com");
+        final AccessTokenRecord token = new AccessTokenRecord();
+        token.setEnvironment("login.microsoftonline.us");
+        token.setSecret("test-token");
+        token.setAccessTokenType("Bearer");
+        token.setExpiresOn("3600");
+        token.setTarget("UserAuthenticationMethod.ReadWrite");
+        mCacheRecords.set(0, CacheRecord.builder().account(original.getAccount())
+                .idToken(original.getIdToken()).accessToken(token).build());
+
+        final TokenProviderResult result = TokenProviderResult.from(new AuthenticationResult(mCacheRecords, null));
+        Assert.assertEquals(MockTokenCreator.MOCK_OBJECT_ID_VALUE, result.getObjectId());
+        Assert.assertEquals("login.microsoftonline.us", result.getAuthorityHost());
     }
 
     @Test

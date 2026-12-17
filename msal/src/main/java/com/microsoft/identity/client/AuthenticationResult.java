@@ -26,6 +26,7 @@ import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RestrictTo;
 
 import com.microsoft.identity.common.java.authscheme.TokenAuthenticationScheme;
 import com.microsoft.identity.common.java.cache.ICacheRecord;
@@ -63,6 +64,13 @@ public final class AuthenticationResult implements IAuthenticationResult {
     @NonNull
     public String getAccessToken() {
         return mAccessToken.getSecret();
+    }
+
+    /** The issuing environment recorded with this access token, not the home account's issuer. */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    @Nullable
+    public String getAccessTokenEnvironment() {
+        return mAccessToken.getEnvironment();
     }
 
     @NonNull

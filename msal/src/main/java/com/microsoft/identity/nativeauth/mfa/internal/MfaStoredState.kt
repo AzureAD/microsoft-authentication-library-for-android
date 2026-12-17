@@ -16,13 +16,35 @@ internal data class MfaStoredState(
     @SerializedName("enrollments") val enrollments: Set<String> = emptySet(),
     @SerializedName("blockedTokenUpdates") val blockedTokenUpdates: Set<String> = emptySet(),
     // Trusted per-request routing, so a tap after restart reaches the request's own route.
-    @SerializedName("routes") val routes: Map<String, Route> = emptyMap()
+    @SerializedName("routes") val routes: Map<String, Route> = emptyMap(),
+    // Hashes of tenant/start-host pairs, not deleted account identifiers or credentials.
+    @SerializedName("deletedUpdateRoutes") val deletedUpdateRoutes: Set<String> = emptySet()
 ) {
     companion object {
         const val MAX_ACCOUNTS = 100
         const val MAX_ROUTES_PER_ACCOUNT = 32
+        private val DIGEST = Regex("[0-9a-f]{64}")
+
+        private fun updateRouteKey(tenant: String, host: String?) =
+            MfaProof.digest("${tenant.lowercase()}\u0000${host.orEmpty().lowercase()}")
     }
     override fun toString(): String = "MfaStoredState(<redacted>)"
+
+    fun blocksDeletedUpdate(tenant: String, host: String): Boolean = deletedUpdateRoutes.isNotEmpty() &&
+        (updateRouteKey(tenant, host) in deletedUpdateRoutes || updateRouteKey(tenant, null) in deletedUpdateRoutes)
+
+    fun withoutRegistration(id: String): MfaStoredState {
+        val guards = if (id in blockedTokenUpdates) {
+            val account = accounts.single { it.id == id }
+            // Legacy pending updates have no start host: every host in that tenant is ambiguous.
+            deletedUpdateRoutes + updateRouteKey(account.tenantId,
+                account.tokenUpdateEndpoint?.let { MfaEndpointPolicy.service(it).host })
+        } else deletedUpdateRoutes
+        // An older reader must fail closed rather than silently ignore a detached replay guard.
+        return copy(version = if (guards.isEmpty()) version else 2, deletedUpdateRoutes = guards,
+            accounts = accounts.filterNot { it.id == id }, blockedTokenUpdates = blockedTokenUpdates - id,
+            routes = routes.filterValues { it.accountId != id })
+    }
 
     data class Route(
         @SerializedName("accountId") val accountId: String,
@@ -68,14 +90,16 @@ internal data class MfaStoredState(
     }
 
     fun validate() {
-        requireMfa(version == 1 && accounts.size <= MAX_ACCOUNTS && submitted.size <= 100_000 &&
+        requireMfa((version == 1 && deletedUpdateRoutes.isEmpty() || version == 2 && deletedUpdateRoutes.isNotEmpty()) &&
+            deletedUpdateRoutes.all(DIGEST::matches) &&
+            accounts.size <= MAX_ACCOUNTS && submitted.size <= 100_000 &&
             enrollments.size <= 100_000, MfaErrorCode.STORAGE_FAILURE)
         requireMfa(token == null || token.isNotBlank() && token.length <= 4096,
             MfaErrorCode.STORAGE_FAILURE)
         requireMfa(accounts.map { it.id }.distinct().size == accounts.size &&
             blockedTokenUpdates.all { id -> accounts.any { it.id == id } },
             MfaErrorCode.STORAGE_FAILURE)
-        requireMfa(enrollments.all { it.matches(Regex("[0-9a-f]{64}")) },
+        requireMfa(enrollments.all(DIGEST::matches),
             MfaErrorCode.STORAGE_FAILURE)
         accounts.forEach {
             requireMfa(listOf(it.id, it.name, it.username, it.secret, it.tenantId, it.objectId,

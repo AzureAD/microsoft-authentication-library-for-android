@@ -3,6 +3,7 @@
 
 package com.microsoft.identity.client.tokenprovider
 
+import com.microsoft.identity.client.AuthenticationResult
 import com.microsoft.identity.client.IAccount
 import com.microsoft.identity.client.IAuthenticationResult
 import com.microsoft.identity.client.IMultiTenantAccount
@@ -26,15 +27,19 @@ import java.util.Date
  * @property objectId Actual authenticated object's identifier in that tenant.
  * @property authenticationScheme Returned token scheme, such as Bearer. Do not relabel an unknown
  * or different scheme as Bearer.
+ * @property authorityHost Host of the authenticated token environment. Do not copy the requested
+ * authority or use the home account's issuer. Leave absent if the provider cannot establish it;
+ * commercial Graph deletion requires this metadata and rejects an unknown environment.
  */
 @ExperimentalMfaApi
-class TokenProviderResult(
+class TokenProviderResult @JvmOverloads constructor(
     val accessToken: String,
     expiresOn: Date?,
     scopes: List<String>,
     val tenantId: String,
     val objectId: String,
-    val authenticationScheme: String
+    val authenticationScheme: String,
+    val authorityHost: String? = null
 ) {
     private val expiresOnMillis = expiresOn?.time
 
@@ -74,7 +79,7 @@ class TokenProviderResult(
                     "The authentication result does not identify its authenticated account.")
             }
             return TokenProviderResult(result.accessToken, result.expiresOn, result.scope.toList(),
-                tenantId, objectId, result.authenticationScheme)
+                tenantId, objectId, result.authenticationScheme, (result as? AuthenticationResult)?.accessTokenEnvironment)
         }
     }
 }

@@ -8,6 +8,7 @@ package com.microsoft.identity.nativeauth.mfa.internal
 import com.microsoft.identity.client.tokenprovider.TokenProvider
 import com.microsoft.identity.client.tokenprovider.TokenProviderParameters
 import com.microsoft.identity.client.tokenprovider.TokenProviderResult
+import com.microsoft.identity.common.java.providers.microsoft.azureactivedirectory.AzureActiveDirectoryCloud.PUBLIC_CLOUD_HOST
 import com.microsoft.identity.nativeauth.mfa.MfaAction
 import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
 import com.microsoft.identity.nativeauth.mfa.MfaDecision
@@ -32,6 +33,7 @@ private const val GRAPH_PERMISSION = "UserAuthenticationMethod.ReadWrite"
 private const val GRAPH_SCOPE = "https://graph.microsoft.com/$GRAPH_PERMISSION"
 private const val NGC_MFA_CLAIMS = """{"access_token":{"amr":{"essential":true,"values":["ngcmfa"]}}}"""
 private val GUID = Regex("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+private val BEARER_CREDENTIAL = Regex("[A-Za-z0-9._~+/-]+=*")
 
 internal class MfaEngine(
     private val store: MfaStore,
@@ -42,6 +44,8 @@ internal class MfaEngine(
     private val updates = Mutex()
     private var snapshot: MfaStoredState? = null
     private var storageFailed = false
+    // Only this exact post-DELETE snapshot may be written after an uncertain deletion save.
+    private var cleanupToRetry: Pair<String, MfaStoredState>? = null
     private var pending: Pending? = null
     private var updating = false
     private val sessions = HashMap<String, Session>()
@@ -75,6 +79,7 @@ internal class MfaEngine(
                     val account = state.accounts.single { it.id == id }
                     if (account.token == token || id in state.blockedTokenUpdates) return@reserve null
                     val endpoint = MfaEndpointPolicy.service(account.endpoint)
+                    if (state.blocksDeletedUpdate(account.tenantId, endpoint.host)) return@reserve null
                     // A late validation identifies only its host and tenant, not its registration.
                     // Older guards did not record the start endpoint, which may since have changed.
                     if (state.accounts.any { other ->
@@ -167,7 +172,7 @@ internal class MfaEngine(
                     val state = load()
                     val previous = state.accounts.singleOrNull { it.id == account.id }
                     if (previous == null) {
-                        commit(state.copy(accounts = state.accounts + account))
+                        commit(state.copy(accounts = state.accounts + account.copy(enrollmentRevision = ++refreshSequence)))
                     } else {
                         requireMfa(previous.tenantId.equals(account.tenantId, true) &&
                             previous.objectId.equals(account.objectId, true), MfaErrorCode.UNKNOWN_ACCOUNT)
@@ -178,12 +183,7 @@ internal class MfaEngine(
                             accounts = state.accounts.map { if (it.id == account.id) replacement else it },
                             routes = state.routes.filterValues { it.accountId != account.id }
                         ))
-                        sessions.values.filter { it.account.id == account.id }.forEach {
-                            invalidatedSessions[it.publicValue] = Unit
-                        }
-                        sessions.values.removeAll { it.account.id == account.id }
-                        rejections.values.removeAll { it.accountId == account.id }
-                        accountRevisions.remove(account.id)
+                        invalidateSessions(account.id)
                     }
                 }
             }
@@ -499,8 +499,9 @@ internal class MfaEngine(
 
     suspend fun respond(value: MfaAuthSession, action: MfaAction): MfaDecision {
         val account = mutex.withLock {
+            requireMfa(value !in invalidatedSessions, MfaErrorCode.INVALID_SESSION)
             val state = load()
-            requireMfa(value.guid !in state.submitted && value !in invalidatedSessions, MfaErrorCode.INVALID_SESSION)
+            requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val session = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
             requireMfa(session.publicValue === value, MfaErrorCode.INVALID_NOTIFICATION)
             if (action is MfaAction.Approve) {
@@ -559,16 +560,21 @@ internal class MfaEngine(
 
     suspend fun deleteAuthMethod(registrationId: String, provider: TokenProvider) {
         val account = mutex.withLock {
+            requireMfa(deleting == null, MfaErrorCode.OPERATION_IN_PROGRESS)
+            cleanupToRetry?.let { (id, next) ->
+                requireMfa(id == registrationId, MfaErrorCode.STORAGE_FAILURE)
+                withContext(NonCancellable) { persistDeletion(id, next) }
+                return
+            }
             val account = load().accounts.singleOrNull { it.id == registrationId }
                 ?: fail(MfaErrorCode.REGISTRATION_NOT_FOUND)
-            requireMfa(deleting == null, MfaErrorCode.OPERATION_IN_PROGRESS)
             deleting = account.id
             account
         }
         try {
             requireMfa(account.tenantId.matches(GUID))
             val endpoint = MfaEndpointPolicy.authenticatorMethod(account.objectId, account.id)
-            val parameters = TokenProviderParameters("https://login.microsoftonline.com/${account.tenantId}",
+            val parameters = TokenProviderParameters("https://$PUBLIC_CLOUD_HOST/${account.tenantId}",
                 listOf(GRAPH_SCOPE), NGC_MFA_CLAIMS, account.tenantId, account.objectId, account.username,
                 correlationId = currentCoroutineContext()[MfaCorrelation]?.let { UUID.fromString(it.id) }
                     ?: UUID.randomUUID())
@@ -580,7 +586,6 @@ internal class MfaEngine(
             } catch (error: Exception) {
                 throw MfaProviderException(error)
             }
-            validateDeletionToken(account, token)
             mutex.withLock {
                 val current = load().accounts.singleOrNull { it.id == account.id }
                 requireMfa(current != null && current.tenantId == account.tenantId &&
@@ -588,19 +593,15 @@ internal class MfaEngine(
                     current.enrollmentRevision == account.enrollmentRevision, MfaErrorCode.UNKNOWN_ACCOUNT)
                 requireMfa(pending == null && !updating && account.id !in deciding, MfaErrorCode.OPERATION_IN_PROGRESS)
                 currentCoroutineContext().ensureActive()
+                validateDeletionToken(account, token)
                 submittedDeletion = account.id
             }
             // Once sent, await the bounded outcome and finish cleanup even if the caller cancels.
             withContext(NonCancellable) {
                 client.deleteAuthenticatorMethod(endpoint, token.accessToken)
                 mutex.withLock {
-                    sessions.values.removeAll { it.account.id == account.id }
-                    rejections.values.removeAll { it.accountId == account.id }
-                    accountRevisions.remove(account.id)
-                    val state = load()
-                    commit(state.copy(accounts = state.accounts.filterNot { it.id == account.id },
-                        blockedTokenUpdates = state.blockedTokenUpdates - account.id,
-                        routes = state.routes.filterValues { it.accountId != account.id }))
+                    invalidateSessions(account.id)
+                    persistDeletion(account.id, load().withoutRegistration(account.id))
                 }
             }
         } finally {
@@ -613,11 +614,33 @@ internal class MfaEngine(
         }
     }
 
+    private fun invalidateSessions(id: String) {
+        sessions.values.filter { it.account.id == id }.forEach {
+            invalidatedSessions[it.publicValue] = Unit
+        }
+        sessions.values.removeAll { it.account.id == id }
+        rejections.values.removeAll { it.accountId == id }
+        accountRevisions.remove(id)
+    }
+
+    // Caller holds mutex in NonCancellable. A failed rename/fsync may already have installed next;
+    // writing the identical logical snapshot again is safe, reading an older one is not.
+    private suspend fun persistDeletion(id: String, next: MfaStoredState) {
+        cleanupToRetry = id to next
+        snapshot = null
+        store.saveConfirmedDeletion(next)
+        snapshot = next
+        cleanupToRetry = null
+    }
+
     private fun validateDeletionToken(account: MfaStoredState.Account, token: TokenProviderResult) {
         requireMfa(token.tenantId.equals(account.tenantId, true) && token.objectId.equals(account.objectId, true),
             MfaErrorCode.ACCOUNT_MISMATCH)
         val expiresOn = token.expiresOn
-        requireMfa(token.accessToken.isNotEmpty() && token.accessToken.all { it in '!'..'~' } &&
+        // MSAL records the commercial preferred-cache host on tokens even when the network host differs.
+        requireMfa(token.authorityHost.equals(PUBLIC_CLOUD_HOST, true) ||
+            token.authorityHost.equals("login.windows.net", true), MfaErrorCode.INVALID_TOKEN)
+        requireMfa(BEARER_CREDENTIAL.matches(token.accessToken) &&
             expiresOn != null && expiresOn.time > System.currentTimeMillis() &&
             token.authenticationScheme.equals("Bearer", true) &&
             token.scopes.any { it.equals(GRAPH_PERMISSION, true) || it.equals(GRAPH_SCOPE, true) },
@@ -633,12 +656,12 @@ internal class MfaEngine(
     }
 
     private suspend fun load(): MfaStoredState {
-        requireMfa(!storageFailed, MfaErrorCode.STORAGE_FAILURE)
+        requireMfa(!storageFailed && cleanupToRetry == null, MfaErrorCode.STORAGE_FAILURE)
         return snapshot ?: store.load().also { it.validate(); snapshot = it }
     }
 
     private suspend fun commit(next: MfaStoredState) = withContext(NonCancellable) {
-        requireMfa(!storageFailed, MfaErrorCode.STORAGE_FAILURE)
+        requireMfa(!storageFailed && cleanupToRetry == null, MfaErrorCode.STORAGE_FAILURE)
         if (next == snapshot) return@withContext
         next.validate()
         try {

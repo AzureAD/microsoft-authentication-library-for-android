@@ -8,8 +8,8 @@ import com.microsoft.identity.common.java.net.NoRetryPolicy
 import com.microsoft.identity.common.java.net.UrlConnectionHttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.net.URI
-import java.net.URL
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,6 +18,10 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody
+import okio.BufferedSink
 
 internal class MfaWireRequest(
     val endpoint: URI,
@@ -30,42 +34,48 @@ internal interface MfaTransport {
     suspend fun send(request: MfaWireRequest): MfaWireResponse
 }
 
-/** Sends each SAS or Graph request exactly once through Common's HTTP client. */
-internal class UrlConnectionMfaTransport(
+internal class MfaHttpTransport(
     private val client: HttpClient = defaultClient(),
-    private val requestTimeoutMillis: Long = 45_000
+    private val requestTimeoutMillis: Long = 45_000,
+    private val graphClient: () -> OkHttpClient = { defaultGraphClient }
 ) : MfaTransport {
-    override suspend fun send(request: MfaWireRequest): MfaWireResponse {
+    override suspend fun send(request: MfaWireRequest): MfaWireResponse = withTimeoutOrNull(requestTimeoutMillis) {
         currentCoroutineContext().ensureActive()
         if (request.method == HttpClient.HttpMethod.DELETE) {
-            MfaEndpointPolicy.graph(request.endpoint.toString())
+            val endpoint = MfaEndpointPolicy.graph(request.endpoint.toString())
+            requireMfa(request.body.isEmpty())
+            val delete = Request.Builder().url(endpoint.toURL()).delete(emptyOneShotBody).apply {
+                request.headers.forEach { (name, value) -> header(name, value) }
+            }.build()
+            // Never decode an error body or record a user-specific URL in Common HTTP telemetry.
+            val call = graphClient().newCall(delete)
+            execute(call::cancel) {
+                call.execute().use { MfaWireResponse(it.code, ByteArray(0)) }
+            }
         } else {
-            MfaEndpointPolicy.service(request.endpoint.toString())
-        }
-        val url = request.endpoint.toURL()
-        val body = request.body.copyOf()
-        return withTimeoutOrNull(requestTimeoutMillis) {
-            execute(request.method, url, request.headers, body)
-        } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
-    }
-
-    private suspend fun execute(
-        method: HttpClient.HttpMethod, url: URL, headers: Map<String, String>, body: ByteArray
-    ): MfaWireResponse =
-        suspendCancellableCoroutine { continuation ->
-            // Disconnects an in-flight request; a request not yet started is never sent.
+            val url = MfaEndpointPolicy.service(request.endpoint.toString()).toURL()
+            val body = request.body.copyOf()
             val signal = CancellationSignal()
-            continuation.invokeOnCancellation { signal.cancel() }
-            Dispatchers.IO.asExecutor().execute {
+            execute(signal::cancel) {
                 CancellationSignal.setForCurrentThread(signal)
-                val result = try {
-                    // An empty body sends no request content, as Graph DELETE requires.
-                    val response = client.method(method, url, headers, body.takeIf { it.isNotEmpty() })
-                    Result.success(MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8)))
-                } catch (_: Exception) {
-                    Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
+                try {
+                    val response = client.method(request.method, url, request.headers, body)
+                    MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8))
                 } finally {
                     CancellationSignal.clearCurrentThread()
+                }
+            }
+        }
+    } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
+
+    private suspend fun execute(cancel: () -> Unit, send: () -> MfaWireResponse): MfaWireResponse =
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { cancel() }
+            Dispatchers.IO.asExecutor().execute {
+                val result = try {
+                    Result.success(send())
+                } catch (_: Exception) {
+                    Result.failure(MfaSdkException(MfaErrorCode.TRANSPORT_FAILURE))
                 }
                 if (continuation.isActive) {
                     result.fold(continuation::resume, continuation::resumeWithException)
@@ -74,6 +84,21 @@ internal class UrlConnectionMfaTransport(
         }
 
     companion object {
+        // Even with connection retries off, a 503 with Retry-After: 0 can trigger an HTTP follow-up.
+        // A one-shot, zero-length body forbids replay without putting any payload on the wire.
+        private val emptyOneShotBody = object : RequestBody() {
+            override fun contentType() = null
+            override fun contentLength() = 0L
+            override fun isOneShot() = true
+            override fun writeTo(sink: BufferedSink) = Unit
+        }
+
+        val defaultGraphClient: OkHttpClient by lazy {
+            OkHttpClient.Builder().retryOnConnectionFailure(false).followRedirects(false)
+                .followSslRedirects(false).connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS).build()
+        }
+
         fun defaultClient(): HttpClient = UrlConnectionHttpClient.builder()
             .retryPolicy(NoRetryPolicy())
             .connectTimeoutMs(15_000).readTimeoutMs(30_000)

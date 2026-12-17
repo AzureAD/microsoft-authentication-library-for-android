@@ -9,11 +9,11 @@ import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.common.java.net.HttpResponse
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEndpointPolicy
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
+import com.microsoft.identity.nativeauth.mfa.internal.MfaHttpTransport
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaWireRequest
 import com.microsoft.identity.nativeauth.mfa.internal.MfaXml
-import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import java.net.URI
 import java.net.URL
@@ -23,15 +23,19 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import okio.Buffer
 import org.junit.Assert.*
 import org.junit.Test
+import org.mockito.Mockito.mock
+import org.mockito.Mockito.verifyNoInteractions
 
 class MfaTransportTest {
     @Test
     fun `request deadline cancels in-flight I O without retrying`() = runBlocking {
         val cancelled = CountDownLatch(1)
         val attempts = AtomicInteger()
-        val client = object : HttpClient by UrlConnectionMfaTransport.defaultClient() {
+        val client = object : HttpClient by MfaHttpTransport.defaultClient() {
             override fun method(
                 httpMethod: HttpClient.HttpMethod, requestUrl: URL,
                 requestHeaders: Map<String, String>, requestContent: ByteArray?
@@ -43,7 +47,7 @@ class MfaTransportTest {
                 return HttpResponse(200, "<response/>", emptyMap())
             }
         }
-        val transport = UrlConnectionMfaTransport(client, requestTimeoutMillis = 1_000)
+        val transport = MfaHttpTransport(client, requestTimeoutMillis = 1_000)
         val failure = runCatching {
             transport.send(MfaWireRequest(URI("https://${MfaTestFixture.HOST}/pad"), emptyMap(), byteArrayOf()))
         }.exceptionOrNull()
@@ -65,14 +69,14 @@ class MfaTransportTest {
                 server.enqueue(MockResponse().setResponseCode(200).setBody(String(success.body, Charsets.UTF_8)))
                 server.start()
                 // Test-only redirection to a loopback server; the product client configuration is unchanged.
-                val product = UrlConnectionMfaTransport.defaultClient()
+                val product = MfaHttpTransport.defaultClient()
                 val loopback = object : HttpClient by product {
                     override fun method(
                         httpMethod: HttpClient.HttpMethod, requestUrl: URL,
                         requestHeaders: Map<String, String>, requestContent: ByteArray?
                     ): HttpResponse = product.method(httpMethod, server.url("/sas").toUrl(), requestHeaders, requestContent)
                 }
-                val service = MfaServiceClient(UrlConnectionMfaTransport(loopback), "com.contoso.mfatest", "1", "16", "Synthetic")
+                val service = MfaServiceClient(MfaHttpTransport(loopback), "com.contoso.mfatest", "1", "16", "Synthetic")
                 val result = runCatching {
                     mfaOperation {
                         service.activation("ActivateNew", URI("https://${MfaTestFixture.HOST}/PfPaWs.asmx"),
@@ -87,31 +91,44 @@ class MfaTransportTest {
     }
 
     @Test
-    fun `Graph deletion sends one bodiless DELETE and rejects other DELETE destinations`() = runBlocking {
+    fun `Graph uses only the status and never follows or replays a DELETE`() = runBlocking {
         MockWebServer().use { server ->
-            server.enqueue(MockResponse().setResponseCode(204))
             server.start()
-            val product = UrlConnectionMfaTransport.defaultClient()
-            val loopback = object : HttpClient by product {
-                override fun method(
-                    httpMethod: HttpClient.HttpMethod, requestUrl: URL,
-                    requestHeaders: Map<String, String>, requestContent: ByteArray?
-                ): HttpResponse = product.method(httpMethod, server.url("/graph").toUrl(), requestHeaders, requestContent)
+            val client = MfaHttpTransport.defaultGraphClient.newBuilder().addInterceptor { chain ->
+                chain.proceed(chain.request().newBuilder().url(server.url("/graph")).build())
+            }.build()
+            val common = mock(HttpClient::class.java)
+            val transport = MfaHttpTransport(common, requestTimeoutMillis = 2_000, graphClient = { client })
+            val service = MfaServiceClient(transport, "test", "1", "16", "Synthetic")
+            val endpoint = MfaEndpointPolicy.authenticatorMethod(MfaTestFixture.account().objectId, "method-1")
+            val responses = listOf(
+                MockResponse().setResponseCode(204) to null,
+                MockResponse().setResponseCode(404).setBody(Buffer().write(ByteArray(MfaXml.LIMIT + 1) { -1 })) to null,
+                MockResponse().setResponseCode(307).setHeader("Location", "/redirected") to MfaErrorCode.SERVICE_REJECTED,
+                MockResponse().setResponseCode(503).setHeader("Retry-After", "0") to MfaErrorCode.SERVICE_REJECTED,
+                MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE) to MfaErrorCode.TRANSPORT_FAILURE,
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) to MfaErrorCode.TRANSPORT_FAILURE
+            )
+            for ((response, _) in responses) server.enqueue(response)
+            // If the final ambiguous request is replayed, the second send would appear to succeed.
+            server.enqueue(MockResponse().setResponseCode(404))
+            for ((index, case) in responses.withIndex()) {
+                val error = runCatching { service.deleteAuthenticatorMethod(endpoint, "graph-token") }.exceptionOrNull()
+                if (case.second == null) assertNull(error) else assertEquals(case.second, (error as MfaProtocolException).code)
+                assertEquals(index + 1, server.requestCount)
+                val request = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                assertEquals("DELETE", request.method)
+                assertEquals("Bearer graph-token", request.getHeader("Authorization"))
+                assertEquals(0L, request.bodySize)
             }
-            val transport = UrlConnectionMfaTransport(loopback)
-            MfaServiceClient(transport, "com.contoso.mfatest", "1", "16", "Synthetic").deleteAuthenticatorMethod(
-                MfaEndpointPolicy.authenticatorMethod(MfaTestFixture.account().objectId, "method-1"), "graph-token")
             val failure = runCatching {
                 transport.send(MfaWireRequest(URI("https://${MfaTestFixture.HOST}/pad"), emptyMap(), byteArrayOf(),
                     HttpClient.HttpMethod.DELETE))
             }.exceptionOrNull()
 
             assertEquals(MfaErrorCode.UNTRUSTED_ENDPOINT, (failure as MfaProtocolException).code)
-            assertEquals(1, server.requestCount)
-            val request = checkNotNull(server.takeRequest(5, TimeUnit.SECONDS))
-            assertEquals("DELETE", request.method)
-            assertEquals("Bearer graph-token", request.getHeader("Authorization"))
-            assertEquals(0L, request.bodySize)
+            assertEquals(responses.size, server.requestCount)
+            verifyNoInteractions(common)
         }
     }
 }

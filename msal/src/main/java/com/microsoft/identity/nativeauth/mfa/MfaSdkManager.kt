@@ -13,7 +13,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
-import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
+import com.microsoft.identity.nativeauth.mfa.internal.MfaHttpTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
@@ -23,8 +23,8 @@ import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
  * Uses encrypted, application-private storage and trusted commercial-cloud service endpoints.
  * The host owns FCM registration, notification delivery, user interaction and, for deletion,
  * token acquisition. A validation-only service response is not a successful workflow.
- * A failed storage commit disables further stateful work on this manager for the process lifetime:
- * the on-disk state may have advanced, and continuing from a cached snapshot is unsafe.
+ * A failed storage commit disables further stateful work: the on-disk state may have advanced.
+ * The only exception is retrying the exact local cleanup for a confirmed [deleteAuthMethod].
  *
  * SDK-originated errors use the same six classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
@@ -177,16 +177,21 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * essential ngcmfa claims; Graph enforces recent strong authentication. If acquisition throws,
      * that exact error propagates without wrapping, classification or logging, and no request is sent.
      * The returned tenant and object must match the registration; a mismatch reports
-     * [MfaSdkException.isUserSignedInWithMismatchedAccount]. An expired, non-Bearer or
-     * insufficiently scoped token is a general error. The access token is not decoded or stored.
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]. A missing or non-commercial authority
+     * host or an unusable, expired, non-Bearer or insufficiently scoped token is a general error.
+     * The access token is not decoded or stored.
      *
      * Only HTTP 204 or 404 removes the local registration and invalidates its sessions. Other
      * responses throw and retain local data, without automatic retry or local-only removal. A
      * transport failure or timeout leaves the remote outcome unknown; a later call can reconcile an
      * already-deleted method through 404. Once the request is sent, cancellation waits for the
-     * bounded response and local cleanup. If that cleanup cannot be persisted, this manager stops
-     * stateful work as after any storage failure; after restart, deleting again reconciles through 404.
+     * bounded response and local cleanup. If saving fails, retry the same ID on this manager to
+     * finish only that save, without acquiring another token or contacting Graph. Other stateful
+     * work cannot proceed until that snapshot is durable. After restart, a still-listed method
+     * can be reconciled through Graph.
      * Other registrations, the push token, replay protection and the host's sign-in state are unchanged.
+     * If a deleted registration had an uncertain push-token update, updates that could receive
+     * its late validation push remain blocked, even after restart.
      *
      * Retrieval and decisions remain available while the provider acquires a token. A decision in
      * flight for the registration prevents deletion; once deletion is sent, decisions for it,
@@ -301,7 +306,7 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                         @Suppress("DEPRECATION")
                         val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
                         MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
-                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
+                            MfaServiceClient(MfaHttpTransport(), app.packageName, version,
                                 Build.VERSION.RELEASE, Build.MODEL))
                     }
                 }

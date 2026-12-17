@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -101,6 +102,7 @@ class TokenProviderContractTest {
         assertEquals(expiresOn, mapped.expiresOn)
         assertEquals(listOf("scope"), mapped.scopes)
         assertEquals("Bearer", mapped.authenticationScheme)
+        assertNull(mapped.authorityHost)
         assertEquals("home-object", TokenProviderResult.from(authenticationResult("home-tenant", home)).objectId)
         for (tenantId in listOf(null, "", "other-tenant")) {
             assertThrows(MsalClientException::class.java) {
