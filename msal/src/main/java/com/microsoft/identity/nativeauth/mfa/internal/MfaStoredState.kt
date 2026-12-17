@@ -81,6 +81,8 @@ internal data class MfaStoredState(
         @SerializedName("routingHint") val routingHint: String = "",
         @SerializedName("countryCode") val countryCode: String = "",
         @SerializedName("tokenUpdateEndpoint") val tokenUpdateEndpoint: String? = null,
+        // Absent in registrations saved before V2 rotation required it; such registrations cannot rotate.
+        @SerializedName("customerAppId") val customerAppId: String? = null,
         @Transient val enrollmentRevision: Long = 0
     ) {
         override fun toString(): String = "MfaStoredState.Account(<redacted>)"
@@ -106,7 +108,8 @@ internal data class MfaStoredState(
         accounts.forEach {
             requireMfa(listOf(it.id, it.name, it.username, it.secret, it.tenantId, it.objectId,
                 it.endpoint, it.token, it.dosPreventer).all { v -> v.isNotBlank() } &&
-                it.token.length <= 4096 && it.previousToken.length <= 4096 && it.hasValidHeaders(),
+                it.token.length <= 4096 && it.previousToken.length <= 4096 && it.hasValidHeaders() &&
+                it.customerAppId?.let(MfaCustomerAppId::isValid) != false,
                 MfaErrorCode.STORAGE_FAILURE)
             MfaEndpointPolicy.service(it.endpoint)
             it.tokenUpdateEndpoint?.let { endpoint ->

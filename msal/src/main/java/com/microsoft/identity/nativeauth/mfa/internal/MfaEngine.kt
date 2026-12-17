@@ -78,6 +78,8 @@ internal class MfaEngine(
                     val state = load()
                     val account = state.accounts.single { it.id == id }
                     if (account.token == token || id in state.blockedTokenUpdates) return@reserve null
+                    // Registrations saved before customerAppId was persisted cannot prove their enrollment app.
+                    if (account.customerAppId == null) return@reserve null
                     val endpoint = MfaEndpointPolicy.service(account.endpoint)
                     if (state.blocksDeletedUpdate(account.tenantId, endpoint.host)) return@reserve null
                     // A late validation identifies only its host and tenant, not its registration.
@@ -98,6 +100,7 @@ internal class MfaEngine(
                 try {
                     val response = client.phoneApp("phoneAppStartDeviceTokenChangeV2Request",
                         operation.endpoint, listOf(
+                            MfaXml("customerAppId", checkNotNull(account.customerAppId)),
                             MfaXml("newDeviceToken", token), MfaXml("version", client.appVersion),
                             MfaXml("osVersion", client.osVersion), MfaXml("appPackageName", client.appName),
                             MfaXml("notificationType", "FCM")
@@ -116,8 +119,10 @@ internal class MfaEngine(
             }
             mutex.withLock {
                 val state = load()
-                requireMfa(state.blockedTokenUpdates.isEmpty() && state.accounts.all { it.token == token },
+                requireMfa(state.blockedTokenUpdates.isEmpty() &&
+                    state.accounts.all { it.token == token || it.customerAppId == null },
                     MfaErrorCode.OUTCOME_UNKNOWN)
+                requireMfa(state.accounts.all { it.token == token }, MfaErrorCode.INVALID_CONFIGURATION)
             }
         } finally {
             withContext(NonCancellable) { mutex.withLock { updating = false } }
@@ -154,10 +159,15 @@ internal class MfaEngine(
             val replicationScope = info.optional("ReplicationScope").orEmpty()
             requireMfa(MfaServiceClient.isValidHeaderValue(tenant) &&
                 MfaServiceClient.isValidHeaderValue(replicationScope))
+            activation.expectedAccount.requireMatch(tenant, objectId, username)
+            // EEID ActivateNew succeeds only after its own validation GUID is answered, and this activation
+            // answers at most one. Callback metadata submitted after the response is not bound to it.
+            mutex.withLock { requireMfa(pending === operation && operation.attempted, MfaErrorCode.INVALID_NOTIFICATION) }
             val validation = awaitValidation(operation)
-            // No service-defined group-key-to-activation binding is established for this client.
-            val validationUsername = validation.response.required("username")
-            requireMfa(validationUsername.equals(username, true) &&
+            // SAS returns no callback username for EEID; ActivateNew is the identity source, so only a
+            // non-blank conflicting username or tenant is rejected.
+            val validationUsername = validation.response.optional("username").orEmpty()
+            requireMfa((validationUsername.isBlank() || validationUsername.equals(username, true)) &&
                 (validation.tenantId == null || validation.tenantId.equals(tenant, true)), MfaErrorCode.INVALID_NOTIFICATION)
             val name = validation.response.required("accountName")
             val dos = validation.response.required("dosPreventer")
@@ -165,7 +175,8 @@ internal class MfaEngine(
                 listOf(MfaXml("confirmationCode", confirmation)))
             val account = MfaStoredState.Account(confirmed.required("phoneAppDetailId"),
                 name, username, secret, tenant, objectId, validation.endpoint.toString(), operation.token, dos,
-                groupKey = validation.response.optional("groupKey").orEmpty(), replicationScope = replicationScope)
+                groupKey = validation.response.optional("groupKey").orEmpty(), replicationScope = replicationScope,
+                customerAppId = activation.customerAppId)
             withContext(NonCancellable) {
                 mutex.withLock {
                     requireMfa(pending === operation)
@@ -267,13 +278,14 @@ internal class MfaEngine(
                     client.context(guid, operation.token, needsDos = true),
                     MfaXml("validationResult", "yes"), MfaXml("accounts")
                 )).also {
-                    it.value("username")
+                    it.optional("username")
                     it.required("accountName")
                     it.required("dosPreventer")
                 }
             } else {
                 val counter = payload.getValue("oathCounter").toLong()
                 client.phoneApp("phoneAppCompleteDeviceTokenChangeV2Request", endpoint, listOf(
+                    MfaXml("customerAppId", checkNotNull(account.customerAppId)),
                     MfaXml("newDeviceToken", operation.token), MfaXml("version", client.appVersion),
                     MfaXml("osVersion", client.osVersion), MfaXml("accounts", children = listOf(
                         MfaXml("account", children = listOf(
@@ -430,10 +442,11 @@ internal class MfaEngine(
             required("azureObjectId").equals(expected.objectId, true) &&
             required("phoneAppDetailId") == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
         requireMfa(info.attributes["mode"] == "standard", MfaErrorCode.UNSUPPORTED_POLICY)
+        // Like Microsoft Authenticator, an omitted flag means false (EEID omits pinChangeRequired);
+        // an explicit flag must still be a recognized negative value.
         for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")) {
-            val value = optional(flag)
-            if (flag == "pinChangeRequired" && value == null) continue
-            requireMfa(value?.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
+            val value = optional(flag) ?: continue
+            requireMfa(value.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
                 MfaErrorCode.UNSUPPORTED_POLICY)
         }
         requireMfa(field("adminPolicies")?.let { it.text.isEmpty() && it.children.isEmpty() } != false,

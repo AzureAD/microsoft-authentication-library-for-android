@@ -7,8 +7,11 @@ package com.microsoft.identity.nativeauth.mfa
 import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.*
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 
@@ -36,6 +39,9 @@ internal class MfaTestFixture : MfaTransport {
     var completionAccountResult = "Success"
     var responseVersion: String? = "1.6"
     var responseFields: (String, List<MfaXml>) -> List<MfaXml> = { _, fields -> fields }
+    // Like SAS, ActivateNew waits (bounded) for this device to answer its validation push.
+    var activationValidationWait = 1_000L
+    private val validations = AtomicInteger()
     var graphDelete: suspend (MfaWireRequest) -> MfaWireResponse = { MfaWireResponse(204, byteArrayOf()) }
 
     fun manager(store: MfaStore = MemoryMfaStore(), timeout: Long = 5_000): MfaSdkManager =
@@ -58,6 +64,7 @@ internal class MfaTestFixture : MfaTransport {
         val operation = if (soap) xml.child("Body").children.single().name
             else request.headers.getValue("x-ms-mac-action")
         val fields = if (soap) xml.child("Body").children.single() else xml.child("request").children.single()
+        val validationsBefore = validations.get()
         operations.send(operation)
         intercept(operation, fields)?.let { return it }
         val account = activationAccount
@@ -72,6 +79,9 @@ internal class MfaTestFixture : MfaTransport {
                     params.required("DeviceName")
                     params.required("Version")
                     assertTrue(params.required("OathCounter").toLong() >= 0)
+                    withTimeoutOrNull(activationValidationWait) {
+                        while (validations.get() == validationsBefore) delay(5)
+                    }
                     listOf(MfaXml("ActivateNewResult", "true"), MfaXml("activationInfo", children = listOfNotNull(
                         MfaXml("Username", account.username), MfaXml("OathTokenSecretKey", account.secret),
                         MfaXml("ConfirmationCode", "synthetic-confirmation"), MfaXml("TenantId", account.tenantId),
@@ -96,6 +106,7 @@ internal class MfaTestFixture : MfaTransport {
             "PhoneAppValidateDeviceToken" -> {
                 assertEquals(TOKEN, fields.child("phoneAppContext").required("deviceToken"))
                 assertEquals("yes", fields.value("validationResult"))
+                validations.incrementAndGet()
                 listOf(MfaXml("username", account.username), MfaXml("accountName", account.name),
                     MfaXml("groupKey", "synthetic-group"), MfaXml("dosPreventer", account.dosPreventer))
             }
@@ -131,6 +142,8 @@ internal class MfaTestFixture : MfaTransport {
                 listOf(MfaXml("authenticationResultResult", "1"))
             }
             "phoneAppStartDeviceTokenChangeV2Request" -> {
+                assertEquals("customerAppId", fields.children.first().name)
+                assertEquals(CUSTOMER_APP_ID, fields.required("customerAppId"))
                 assertEquals(NEW_TOKEN, fields.required("newDeviceToken"))
                 assertEquals("FCM", fields.value("notificationType"))
                 assertEquals(PACKAGE, fields.required("appPackageName"))
@@ -138,6 +151,8 @@ internal class MfaTestFixture : MfaTransport {
                 listOf(MfaXml("deviceTokenChangeResult", "1"))
             }
             "phoneAppCompleteDeviceTokenChangeV2Request" -> {
+                assertEquals("customerAppId", fields.children.first().name)
+                assertEquals(CUSTOMER_APP_ID, fields.required("customerAppId"))
                 assertEquals(NEW_TOKEN, fields.required("newDeviceToken"))
                 val item = fields.child("accounts").children.single()
                 assertEquals(fetchedAccount.objectId, item.value("azureObjectId"))
@@ -179,11 +194,16 @@ internal class MfaTestFixture : MfaTransport {
         const val NEW_TOKEN = "synthetic-replacement-token"
         const val GUID = "11111111-1111-4111-8111-111111111111"
         const val GRAPH_DELETE = "GraphDelete"
+        const val CUSTOMER_APP_ID = "44444444-4444-4444-8444-444444444444"
+        const val CALLBACK_PATH = "/eeid/mac/MobileAppCommunicator.svc"
+        const val ACTIVATION_PATH = "/eeid/activatev2/123456789/SASPUBTEST/PfPaWs.asmx"
         fun account(id: String = "method-1") = MfaStoredState.Account(
             id, "Example account", "user@example.invalid", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
             "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",
-            "https://$HOST/pad", TOKEN, "synthetic-dos")
-        fun registration() = MfaRegistrationParameters.Activation("synthetic-code", "https://$HOST")
+            "https://$HOST$CALLBACK_PATH", TOKEN, "synthetic-dos", customerAppId = CUSTOMER_APP_ID)
+        fun expected() = account().let { MfaExpectedAccount(it.tenantId, it.objectId, it.username) }
+        fun registration() = MfaRegistrationParameters.Activation("synthetic-code", "https://$HOST$ACTIVATION_PATH",
+            CUSTOMER_APP_ID, expected())
         fun validation(rotation: Boolean = false) = mapOf(
             "type" to "validate", "guid" to GUID, "url" to HOST,
             "validationScenario" to if (rotation) "DeviceTokenChangeV2" else "QrRegistration",

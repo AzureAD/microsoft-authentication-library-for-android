@@ -57,6 +57,8 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Supplying the old token does not resolve an uncertain update.
      * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
+     * Registrations saved without a customer application ID are not rotated; re-enroll them with
+     * [MfaRegistrationParameters.customerAppId] so this call can succeed.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
@@ -73,7 +75,12 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * input; begins activation and processes validation pushes concurrently through
      * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
      * the notification tenant ID (if supplied), then confirm with the service and persist locally
-     * before returning display metadata. If SAS reuses the ID for the same account, replace its
+     * before returning display metadata. The validation push may omit its username; the identity
+     * returned by activation must match [MfaRegistrationParameters.expectedAccount] (otherwise
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]) and is stored, and a non-blank
+     * conflicting username still fails. Validation-push metadata is used only if that push was
+     * answered while activation was in progress.
+     * If SAS reuses the ID for the same account, replace its
      * credentials and invalidate that registration's outstanding local sessions.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost

@@ -2,6 +2,7 @@ MSAL Wiki : https://github.com/AzureAD/microsoft-authentication-library-for-andr
 
 vNext
 ----------
+- [MINOR] Align experimental MFA with EEID service behavior: require the customer Entra application (client) ID and the signed-in `MfaExpectedAccount` in `MfaRegistrationParameters`, fail enrollment when the activation identity does not match, send the application ID in V2 push-token rotation, accept validation callbacks without a username only when answered during activation, accept only EEID activation (`/eeid/activatev2/.../PfPaWs.asmx`) and callback (`/eeid/mac/MobileAppCommunicator.svc`) routes, and treat an absent credential policy or omitted policy flags as no extra requirement when number matching is complete. (AB#3843918) (#PR_NUMBER)
 - [PATCH] Add experimental MFA registration deletion through Microsoft Graph with a host-supplied token provider, and map MSAL results to the token's tenant identity with `TokenProviderResult.from`. Graph deletion uses Common's HTTP client without recording the request URL in HTTP telemetry or reading response bodies. (AB#3843918) (#2674)
 - [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process. (AB#3843918) (#2673)
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps. (AB#3843918) (#2673)

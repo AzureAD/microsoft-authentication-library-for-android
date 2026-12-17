@@ -15,7 +15,9 @@ internal object MfaCredentialPolicy {
     fun blockedReasons(
         encoded: String?, numberMatching: Boolean
     ): Set<MfaApprovalBlockReason> {
-        if (encoded == null) return setOf(UNKNOWN_POLICY)
+        // SAS may return an empty policy alongside number matching; Microsoft Authenticator treats it as
+        // carrying no extra requirement. Absent challenges still leave the request unauthorized.
+        if (encoded.isNullOrBlank()) return if (numberMatching) emptySet() else setOf(UNKNOWN_POLICY)
         return try {
             valid(encoded.length <= ((MAX_BYTES + 2) / 3) * 4 &&
                 encoded.matches(Regex("[A-Za-z0-9_+/\\-]+={0,2}")))

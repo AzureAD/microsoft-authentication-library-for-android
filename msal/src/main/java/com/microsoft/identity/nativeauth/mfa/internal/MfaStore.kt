@@ -83,6 +83,9 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
             if (account.asJsonObject.has("tokenUpdateEndpoint")) {
                 requiredString(account.asJsonObject, "tokenUpdateEndpoint")
             }
+            if (account.asJsonObject.has("customerAppId")) {
+                requiredString(account.asJsonObject, "customerAppId")
+            }
             for (field in listOf("id", "name", "username", "secret", "tenantId", "objectId",
                 "endpoint", "token", "previousToken", "dosPreventer", "groupKey", "replicationScope", "routingHint", "countryCode")) {
                 requiredString(account.asJsonObject, field)
