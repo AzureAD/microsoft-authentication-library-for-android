@@ -341,14 +341,18 @@ internal class MfaEngine(
 
     suspend fun pull(): List<MfaAuthSession> {
         val accounts = mutex.withLock { load().accounts }
-        return accounts.mapNotNull { account ->
+        val found = accounts.mapNotNull { account ->
             try {
                 discover(account.id)
             } catch (error: MfaProtocolException) {
-                // A registration deleted while polling has no sessions; others are still returned.
-                if (mutex.withLock { load().accounts.none { it.id == account.id } }) null else throw error
+                // A registration deleted or re-enrolled while polling has no sessions; others are still returned.
+                val current = mutex.withLock { load().accounts.any { it.id == account.id &&
+                    it.enrollmentRevision == account.enrollmentRevision } }
+                if (current) throw error else null
             }
-        }.distinctBy { it.guid }
+        }
+        // Omit sessions invalidated by a deletion or re-enrollment that finished during the poll.
+        return mutex.withLock { found.filter { it !in invalidatedSessions } }.distinctBy { it.guid }
     }
 
     private suspend fun discover(

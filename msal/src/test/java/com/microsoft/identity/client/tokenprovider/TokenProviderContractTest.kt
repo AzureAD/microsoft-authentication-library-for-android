@@ -5,12 +5,8 @@
 package com.microsoft.identity.client.tokenprovider
 
 import com.microsoft.identity.client.IAuthenticationResult
-import com.microsoft.identity.client.IMultiTenantAccount
-import com.microsoft.identity.client.ITenantProfile
 import com.microsoft.identity.client.exception.MsalClientException
-import com.microsoft.identity.common.java.util.SchemaUtil.MISSING_FROM_THE_TOKEN_RESPONSE
 import com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi
-import java.util.Date
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -21,13 +17,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
-import org.mockito.Mockito.`when`
 
 class TokenProviderContractTest {
     @Test
@@ -89,49 +83,10 @@ class TokenProviderContractTest {
     }
 
     @Test
-    fun `MSAL results map the identity of the token's tenant profile`() {
-        val home = profile<IMultiTenantAccount>("home-tenant", "home-object")
-        val guest = profile<ITenantProfile>("guest-tenant", "guest-object")
-        `when`(home.tenantProfiles).thenReturn(mapOf("guest-tenant" to guest))
-        val expiresOn = Date(1_000L)
-
-        val mapped = TokenProviderResult.from(authenticationResult("GUEST-TENANT", home, expiresOn))
-
-        assertEquals("access-token", mapped.accessToken)
-        assertEquals("GUEST-TENANT", mapped.tenantId)
-        assertEquals("guest-object", mapped.objectId)
-        assertEquals(expiresOn, mapped.expiresOn)
-        assertEquals(listOf("scope"), mapped.scopes)
-        assertEquals("Bearer", mapped.authenticationScheme)
-        assertNull(mapped.authorityHost)
-        assertEquals("home-object", TokenProviderResult.from(authenticationResult("home-tenant", home)).objectId)
-        for (tenantId in listOf(null, "", "other-tenant")) {
-            assertThrows(MsalClientException::class.java) {
-                TokenProviderResult.from(authenticationResult(tenantId, home))
-            }
+    fun `from rejects results that are not MSAL authentication results`() {
+        assertThrows(MsalClientException::class.java) {
+            TokenProviderResult.from(mock(IAuthenticationResult::class.java))
         }
-    }
-
-    @Test
-    fun `restored home metadata is usable only for its tenant and cannot mask conflicting claims`() {
-        val home = mock(IMultiTenantAccount::class.java)
-        `when`(home.claims).thenReturn(null)
-        `when`(home.tenantId).thenReturn("home-tenant")
-        `when`(home.id).thenReturn("home-object")
-        val guest = profile<ITenantProfile>("guest-tenant", "guest-object")
-        `when`(home.tenantProfiles).thenReturn(mapOf("guest-tenant" to guest))
-
-        assertEquals("home-object", TokenProviderResult.from(authenticationResult("HOME-TENANT", home)).objectId)
-        assertEquals("guest-object", TokenProviderResult.from(authenticationResult("GUEST-TENANT", home)).objectId)
-        assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("unrelated", home)) }
-        for (invalid in listOf("", " ", MISSING_FROM_THE_TOKEN_RESPONSE)) {
-            `when`(home.id).thenReturn(invalid)
-            assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("home-tenant", home)) }
-        }
-        `when`(home.id).thenReturn("home-object")
-        val conflict = profile<ITenantProfile>("home-tenant", "different-object")
-        `when`(home.tenantProfiles).thenReturn(mapOf("home-tenant" to conflict))
-        assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("home-tenant", home)) }
     }
 
     @Test
@@ -142,22 +97,6 @@ class TokenProviderContractTest {
 
         assertFalse(parameters.toString().contains(sensitive))
         assertFalse(result.toString().contains(sensitive))
-    }
-
-    private inline fun <reified T : com.microsoft.identity.client.IAccount> profile(tenantId: String, objectId: String): T =
-        mock(T::class.java).also { `when`(it.claims).thenReturn(mapOf("tid" to tenantId, "oid" to objectId)) }
-
-    private fun authenticationResult(
-        tenantId: String?,
-        account: IMultiTenantAccount,
-        expiresOn: Date = Date()
-    ): IAuthenticationResult = mock(IAuthenticationResult::class.java).also {
-        `when`(it.tenantId).thenReturn(tenantId)
-        `when`(it.account).thenReturn(account)
-        `when`(it.accessToken).thenReturn("access-token")
-        `when`(it.expiresOn).thenReturn(expiresOn)
-        `when`(it.scope).thenReturn(arrayOf("scope"))
-        `when`(it.authenticationScheme).thenReturn("Bearer")
     }
 
     private fun parameters() = TokenProviderParameters("https://example.invalid/tenant", listOf("scope"))

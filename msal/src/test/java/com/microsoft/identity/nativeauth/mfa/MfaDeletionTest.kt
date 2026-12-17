@@ -107,6 +107,65 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `polling omits an earlier session whose registration is deleted before the poll finishes`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val other = account("other").copy(dosPreventer = "other",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
+        val polling = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        fixture.intercept = { operation, fields ->
+            if (operation == "PhoneAppCheckForAuthentication") {
+                val second = fields.value("dosPreventer") == other.dosPreventer
+                fixture.fetchedAccount = if (second) other else account()
+                if (second) {
+                    polling.complete(Unit)
+                    resume.await()
+                }
+            }
+            null
+        }
+        val pull = async { manager.pullPendingNotifications() }
+        polling.await()
+        manager.deleteAuthMethod(account().id, Provider { token() })
+        resume.complete(Unit)
+        assertEquals(listOf(other.id), pull.await().map { it.registrationId })
+    }
+
+    @Test
+    fun `polling skips a registration re-enrolled with the same id mid-poll`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val other = account("other").copy(dosPreventer = "other",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
+        val polling = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        fixture.intercept = { operation, fields ->
+            when (operation) {
+                "PhoneAppCheckForAuthentication" -> {
+                    val first = fields.value("dosPreventer") == account().dosPreventer
+                    fixture.fetchedAccount = if (first) account() else other
+                    if (first && !polling.isCompleted) {
+                        polling.complete(Unit)
+                        resume.await()
+                    }
+                }
+                "ActivateNew" -> manager.handlePushNotification(validation())
+            }
+            null
+        }
+        val pull = async { manager.pullPendingNotifications() }
+        try {
+            withTimeout(5_000) { polling.await() }
+            manager.deleteAuthMethod(account().id, Provider { token() })
+            manager.registerAuthMethod(registration())
+        } finally {
+            resume.complete(Unit)
+        }
+        assertEquals(listOf(other.id), withTimeout(5_000) { pull.await() }.map { it.registrationId })
+    }
+
+    @Test
     fun `provider errors propagate unchanged through both APIs without a Graph request`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
