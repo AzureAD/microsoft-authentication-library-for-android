@@ -8,6 +8,7 @@ import com.microsoft.identity.client.IAuthenticationResult
 import com.microsoft.identity.client.IMultiTenantAccount
 import com.microsoft.identity.client.ITenantProfile
 import com.microsoft.identity.client.exception.MsalClientException
+import com.microsoft.identity.common.java.util.SchemaUtil.MISSING_FROM_THE_TOKEN_RESPONSE
 import com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi
 import java.util.Date
 import java.util.concurrent.CountDownLatch
@@ -109,6 +110,28 @@ class TokenProviderContractTest {
                 TokenProviderResult.from(authenticationResult(tenantId, home))
             }
         }
+    }
+
+    @Test
+    fun `restored home metadata is usable only for its tenant and cannot mask conflicting claims`() {
+        val home = mock(IMultiTenantAccount::class.java)
+        `when`(home.claims).thenReturn(null)
+        `when`(home.tenantId).thenReturn("home-tenant")
+        `when`(home.id).thenReturn("home-object")
+        val guest = profile<ITenantProfile>("guest-tenant", "guest-object")
+        `when`(home.tenantProfiles).thenReturn(mapOf("guest-tenant" to guest))
+
+        assertEquals("home-object", TokenProviderResult.from(authenticationResult("HOME-TENANT", home)).objectId)
+        assertEquals("guest-object", TokenProviderResult.from(authenticationResult("GUEST-TENANT", home)).objectId)
+        assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("unrelated", home)) }
+        for (invalid in listOf("", " ", MISSING_FROM_THE_TOKEN_RESPONSE)) {
+            `when`(home.id).thenReturn(invalid)
+            assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("home-tenant", home)) }
+        }
+        `when`(home.id).thenReturn("home-object")
+        val conflict = profile<ITenantProfile>("home-tenant", "different-object")
+        `when`(home.tenantProfiles).thenReturn(mapOf("home-tenant" to conflict))
+        assertThrows(MsalClientException::class.java) { TokenProviderResult.from(authenticationResult("home-tenant", home)) }
     }
 
     @Test

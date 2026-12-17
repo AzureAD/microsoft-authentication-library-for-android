@@ -86,6 +86,27 @@ public class AuthenticationResultTest {
     }
 
     @Test
+    public void tokenProviderMapsHomeAccountRestoredWithoutAnIdToken() throws Exception {
+        final AccountRecord account = new AccountRecord();
+        account.setLocalAccountId(MockTokenCreator.MOCK_OBJECT_ID_VALUE);
+        account.setRealm(MockTokenCreator.MOCK_TENANT_ID_VALUE);
+        account.setHomeAccountId(account.getLocalAccountId() + "." + account.getRealm());
+        final AccessTokenRecord token = new AccessTokenRecord();
+        token.setEnvironment("login.windows.net");
+        token.setAccessTokenType("Bearer");
+        token.setTarget("UserAuthenticationMethod.ReadWrite");
+        token.setSecret("test-token");
+        token.setExpiresOn("3600");
+        mCacheRecords.set(0, CacheRecord.builder().account(account).accessToken(token).build());
+
+        final AuthenticationResult restored = new AuthenticationResult(mCacheRecords, null);
+        Assert.assertNull(restored.getAccount().getClaims());
+        final TokenProviderResult mapped = TokenProviderResult.from(restored);
+        Assert.assertEquals(account.getLocalAccountId(), mapped.getObjectId());
+        Assert.assertEquals(account.getRealm(), mapped.getTenantId());
+    }
+
+    @Test
     public void testAuthenticationResultHasCorrelationIdIfValidCorrelationIdWasProvided() {
         final UUID correlationId = UUID.randomUUID();
 

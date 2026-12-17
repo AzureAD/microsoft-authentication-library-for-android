@@ -8,6 +8,7 @@ import com.microsoft.identity.client.IAccount
 import com.microsoft.identity.client.IAuthenticationResult
 import com.microsoft.identity.client.IMultiTenantAccount
 import com.microsoft.identity.client.exception.MsalClientException
+import com.microsoft.identity.common.java.util.SchemaUtil.MISSING_FROM_THE_TOKEN_RESPONSE
 import com.microsoft.identity.nativeauth.mfa.ExperimentalMfaApi
 import java.util.Collections
 import java.util.Date
@@ -57,22 +58,26 @@ class TokenProviderResult @JvmOverloads constructor(
     companion object {
         /**
          * Maps an MSAL result to the account in the token's tenant, including a guest tenant
-         * profile of a multi-tenant account, rather than the home account identifier.
+         * profile of a multi-tenant account. A home account restored without an ID token can
+         * supply its cached object ID only for a result in its own tenant.
          * @throws MsalClientException If the result does not identify exactly one authenticated
          * account in its tenant.
          */
         @JvmStatic
         @Throws(MsalClientException::class)
         fun from(result: IAuthenticationResult): TokenProviderResult {
-            val tenantId = result.tenantId?.takeIf { it.isNotBlank() }
+            val tenantId = result.tenantId?.takeIf { it.isNotBlank() && it != MISSING_FROM_THE_TOKEN_RESPONSE }
             val account = result.account
             val profiles = listOf<IAccount>(account) +
                 (account as? IMultiTenantAccount)?.tenantProfiles?.values.orEmpty()
             val objectId = profiles.mapNotNull { profile ->
                 val claims = profile.claims
-                (claims?.get("oid") as? String)?.takeIf {
-                    it.isNotBlank() && (claims["tid"] as? String).equals(tenantId, ignoreCase = true)
+                val id = when {
+                    claims == null && profile === account && tenantId?.equals(account.tenantId, true) == true -> account.id
+                    claims != null && tenantId?.equals(claims["tid"] as? String, true) == true -> claims["oid"] as? String
+                    else -> null
                 }
+                id?.takeIf { it.isNotBlank() && it != MISSING_FROM_THE_TOKEN_RESPONSE }
             }.distinct().singleOrNull()
             if (tenantId == null || objectId == null) {
                 throw MsalClientException(MsalClientException.UNKNOWN_ERROR,

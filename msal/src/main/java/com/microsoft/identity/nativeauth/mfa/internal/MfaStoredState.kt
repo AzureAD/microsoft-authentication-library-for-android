@@ -30,8 +30,10 @@ internal data class MfaStoredState(
     }
     override fun toString(): String = "MfaStoredState(<redacted>)"
 
-    fun blocksDeletedUpdate(tenant: String, host: String): Boolean = deletedUpdateRoutes.isNotEmpty() &&
-        (updateRouteKey(tenant, host) in deletedUpdateRoutes || updateRouteKey(tenant, null) in deletedUpdateRoutes)
+    // The guard hashes include the tenant, so an unidentified tenant cannot rule out a match.
+    fun blocksDeletedUpdate(tenant: String?, host: String): Boolean = deletedUpdateRoutes.isNotEmpty() &&
+        (tenant.isNullOrBlank() || updateRouteKey(tenant, host) in deletedUpdateRoutes ||
+            updateRouteKey(tenant, null) in deletedUpdateRoutes)
 
     fun withoutRegistration(id: String): MfaStoredState {
         val guards = if (id in blockedTokenUpdates) {

@@ -186,6 +186,39 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `late unlabelled rotation cannot consume enrollment validation after deletion`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account().copy(tokenUpdateEndpoint = account().endpoint)
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target),
+            blockedTokenUpdates = setOf(target.id)))
+        fixture.manager(store).deleteAuthMethod(target.id, Provider { token() })
+        val restarted = fixture.manager(store)
+        val enrolling = async { restarted.registerAuthMethod(registration()) }
+        fixture.await("ActivateNew")
+        val ambiguous = validation(rotation = true) - "validationScenario"
+        for (late in listOf(ambiguous, ambiguous - "tenantId", validation(rotation = true))) {
+            assertEquals("INVALID_NOTIFICATION", error { restarted.handlePushNotification(late) }.errorMessage)
+        }
+        assertTrue(fixture.requests.none { it.headers["x-ms-mac-action"] == "PhoneAppValidateDeviceToken" })
+        restarted.handlePushNotification(validation())
+        assertEquals(target.id, withTimeout(5_000) { enrolling.await() }.registrationId)
+    }
+
+    @Test
+    fun `unlabelled enrollment validation still works for a distinguishable deleted update route`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account().copy(tokenUpdateEndpoint = "https://other.phonefactor.net/pad")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target),
+            blockedTokenUpdates = setOf(target.id)))
+        val manager = fixture.manager(store)
+        manager.deleteAuthMethod(target.id, Provider { token() })
+        val enrolling = async { manager.registerAuthMethod(registration()) }
+        fixture.await("ActivateNew")
+        manager.handlePushNotification(validation() - "validationScenario")
+        assertEquals(target.id, withTimeout(5_000) { enrolling.await() }.registrationId)
+    }
+
+    @Test
     fun `unknown or unsafe registrations fail before token acquisition`() = runBlocking {
         val provider = Provider { token() }
         val fixture = MfaTestFixture()

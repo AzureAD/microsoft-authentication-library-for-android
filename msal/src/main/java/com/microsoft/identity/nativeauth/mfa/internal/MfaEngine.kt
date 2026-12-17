@@ -242,12 +242,14 @@ internal class MfaEngine(
     private suspend fun validatePush(guid: String, endpoint: URI, payload: Map<String, String>) {
         val tenantId = payload["tenantId"]
         val operation = mutex.withLock {
-            load()
+            val state = load()
             val p = pending ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
             requireMfa(!p.attempted, MfaErrorCode.OUTCOME_UNKNOWN)
             requireMfa(endpoint.host.equals(p.endpoint.host, ignoreCase = true), MfaErrorCode.UNTRUSTED_ENDPOINT)
             val scenario = if (p.account == null) "QrRegistration" else "DeviceTokenChangeV2"
-            requireMfa((payload["validationScenario"] ?: scenario) == scenario,
+            val suppliedScenario = payload["validationScenario"]
+            requireMfa(if (suppliedScenario != null) suppliedScenario == scenario
+                else p.account != null || !state.blocksDeletedUpdate(tenantId, endpoint.host),
                 MfaErrorCode.INVALID_NOTIFICATION)
             if (p.account != null) {
                 requireMfa(p.account.tenantId.equals(tenantId, ignoreCase = true) &&
