@@ -13,6 +13,7 @@ import com.microsoft.identity.nativeauth.mfa.MfaRegistrationResult
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
+import java.util.WeakHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -37,8 +38,9 @@ internal class MfaEngine(
     private var pending: Pending? = null
     private var updating = false
     private val sessions = HashMap<String, Session>()
-    // Newest refresh revision and code whose authoritative response for a request failed validation.
-    private val rejections = HashMap<String, Pair<Long, MfaErrorCode>>()
+    private val invalidatedSessions = WeakHashMap<MfaAuthSession, Unit>()
+    // Newest authoritative validation failure per request.
+    private val rejections = HashMap<String, Rejection>()
     private var refreshSequence = 0L
     private val accountRevisions = HashMap<String, Long>()
 
@@ -151,8 +153,26 @@ internal class MfaEngine(
                 mutex.withLock {
                     requireMfa(pending === operation)
                     val state = load()
-                    requireMfa(state.accounts.none { it.id == account.id })
-                    commit(state.copy(accounts = state.accounts + account))
+                    val previous = state.accounts.singleOrNull { it.id == account.id }
+                    if (previous == null) {
+                        commit(state.copy(accounts = state.accounts + account))
+                    } else {
+                        requireMfa(previous.tenantId.equals(account.tenantId, true) &&
+                            previous.objectId.equals(account.objectId, true), MfaErrorCode.UNKNOWN_ACCOUNT)
+                        // Re-enrollment does not establish that an earlier V2 update cannot deliver a late push.
+                        val replacement = account.copy(enrollmentRevision = ++refreshSequence,
+                            tokenUpdateEndpoint = previous.tokenUpdateEndpoint)
+                        commit(state.copy(
+                            accounts = state.accounts.map { if (it.id == account.id) replacement else it },
+                            routes = state.routes.filterValues { it.accountId != account.id }
+                        ))
+                        sessions.values.filter { it.account.id == account.id }.forEach {
+                            invalidatedSessions[it.publicValue] = Unit
+                        }
+                        sessions.values.removeAll { it.account.id == account.id }
+                        rejections.values.removeAll { it.accountId == account.id }
+                        accountRevisions.remove(account.id)
+                    }
                 }
             }
             return account.display()
@@ -286,7 +306,8 @@ internal class MfaEngine(
         val current = state.accounts.singleOrNull { it.id == account.id }
         requireMfa(current != null && account.id in state.blockedTokenUpdates &&
             current.token == account.token && current.objectId == account.objectId &&
-            current.tenantId == account.tenantId, MfaErrorCode.OUTCOME_UNKNOWN)
+            current.tenantId == account.tenantId &&
+            current.enrollmentRevision == account.enrollmentRevision, MfaErrorCode.OUTCOME_UNKNOWN)
         commit(state.copy(accounts = state.accounts.map {
             if (it.id == account.id) it.copy(previousToken = it.token, token = operation.token, tokenUpdateEndpoint = null) else it
         }, blockedTokenUpdates = state.blockedTokenUpdates - account.id))
@@ -311,12 +332,13 @@ internal class MfaEngine(
                 MfaXml("previousDeviceToken", account.previousToken),
                 MfaXml("version", client.appVersion), MfaXml("osVersion", client.osVersion)
             ), account.headers())
-        numericSuccess(response.value("checkForAuthenticationResult"), "1")
-        val padUrl = response.value("padUrl")
-        if (pushEndpoint == null && padUrl.isEmpty()) return null
+        val result = response.value("checkForAuthenticationResult")
+        // SAS returns InvalidDevice when there is no pending work. A push still needs a proof.
+        if (pushEndpoint == null && result == "101") return null
+        numericSuccess(result, "1")
         requireMfa(response.required("username").equals(account.username, true), MfaErrorCode.UNKNOWN_ACCOUNT)
         val counter = response.required("oathCounter").toLongOrNull() ?: fail(MfaErrorCode.INVALID_RESPONSE)
-        return fetch(guid, account, pushEndpoint ?: MfaEndpointPolicy.notification(padUrl),
+        return fetch(guid, account, pushEndpoint ?: MfaEndpointPolicy.notification(response.required("padUrl")),
             MfaProof.validation(account.secret, counter), revision)
     }
 
@@ -334,6 +356,7 @@ internal class MfaEngine(
             // Taps, decisions and redelivered pushes reuse the trusted request route, which survives
             // restarts, at any supplied endpoint; tokens can rotate during discovery.
             val current = state.accounts.single { it.id == expected.id }
+            requireMfa(current.enrollmentRevision == expected.enrollmentRevision, MfaErrorCode.INVALID_SESSION)
             val trusted = session?.account ?: stored?.applyTo(current)
             Triple(discoveryRevision ?: ++refreshSequence, trusted, current.token)
         }
@@ -351,7 +374,14 @@ internal class MfaEngine(
             // request; an untrusted response GUID is used only for discovery. Transport failures carry no verdict.
             val rejected = guid.ifEmpty { id }
             if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE) {
-                withContext(NonCancellable) { mutex.withLock { reject(rejected, revision, error.code) } }
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        val current = snapshot?.accounts?.singleOrNull { it.id == expected.id }
+                        if (current?.enrollmentRevision == expected.enrollmentRevision) {
+                            reject(rejected, expected.id, revision, error.code)
+                        }
+                    }
+                }
             }
             throw error
         }
@@ -394,6 +424,9 @@ internal class MfaEngine(
             MfaErrorCode.UNSUPPORTED_POLICY)
         return mutex.withLock {
             val state = load()
+            val latestAccount = state.accounts.singleOrNull { it.id == expected.id }
+                ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
+            requireMfa(latestAccount.enrollmentRevision == expected.enrollmentRevision, MfaErrorCode.INVALID_SESSION)
             if (id in state.submitted) {
                 // A locally submitted request stays replay-blocked; polling moves on to other accounts.
                 if (guid.isEmpty()) return@withLock null
@@ -401,8 +434,6 @@ internal class MfaEngine(
             }
             // An older refresh still in flight cannot override a newer authoritative rejection.
             requireNotRejected(id, revision)
-            val latestAccount = state.accounts.singleOrNull { it.id == expected.id }
-                ?: fail(MfaErrorCode.UNKNOWN_ACCOUNT)
             val existing = sessions[id]
             requireMfa(existing == null || existing.account.id == expected.id)
             requireMfa(existing == null || existing.publicValue.requiresNumberMatching == number,
@@ -435,21 +466,21 @@ internal class MfaEngine(
     }
 
     // Called under mutex. Only a rejection newer than the published session can block it.
-    private fun reject(guid: String, revision: Long, code: MfaErrorCode) {
-        if (revision > maxOf(sessions[guid]?.revision ?: 0L, rejections[guid]?.first ?: 0L)) {
-            rejections[guid] = revision to code
+    private fun reject(guid: String, accountId: String, revision: Long, code: MfaErrorCode) {
+        if (revision > maxOf(sessions[guid]?.revision ?: 0L, rejections[guid]?.revision ?: 0L)) {
+            rejections[guid] = Rejection(accountId, revision, code)
         }
     }
 
     // Called under mutex. Fails with the newer rejection's code without consuming the session.
     private fun requireNotRejected(guid: String, revision: Long) {
-        rejections[guid]?.let { (rejected, code) -> requireMfa(rejected < revision, code) }
+        rejections[guid]?.let { requireMfa(it.revision < revision, it.code) }
     }
 
     suspend fun respond(value: MfaAuthSession, action: MfaAction): MfaDecision {
         val account = mutex.withLock {
             val state = load()
-            requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
+            requireMfa(value.guid !in state.submitted && value !in invalidatedSessions, MfaErrorCode.INVALID_SESSION)
             val session = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_NOTIFICATION)
             requireMfa(session.publicValue === value, MfaErrorCode.INVALID_NOTIFICATION)
             if (action is MfaAction.Approve) {
@@ -463,6 +494,7 @@ internal class MfaEngine(
             val state = load()
             requireMfa(value.guid !in state.submitted, MfaErrorCode.INVALID_SESSION)
             val current = sessions[value.guid] ?: fail(MfaErrorCode.INVALID_SESSION)
+            requireMfa(current.publicValue === value, MfaErrorCode.INVALID_SESSION)
             // A newer same-GUID rejection may complete after this decision's own refresh.
             requireNotRejected(value.guid, current.revision)
             val currentToken = state.accounts.single { it.id == account.id }.token
@@ -556,6 +588,8 @@ internal class MfaEngine(
     )
 
     private class Validation(val response: MfaXml, val endpoint: URI, val tenantId: String?)
+
+    private class Rejection(val accountId: String, val revision: Long, val code: MfaErrorCode)
 
     private class Session(
         val publicValue: MfaAuthSession,
