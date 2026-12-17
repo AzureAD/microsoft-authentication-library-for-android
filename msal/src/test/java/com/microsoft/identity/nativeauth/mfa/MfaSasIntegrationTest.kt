@@ -107,7 +107,7 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `shared host discovery requests the pushed GUID and ignores unrelated routing`() = runBlocking {
+    fun `shared host discovery uses the pushed GUID and endpoint despite different or empty polling routes`() = runBlocking {
         val fixture = MfaTestFixture()
         val other = account("other").copy(dosPreventer = "other")
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(other, account())))
@@ -118,18 +118,23 @@ class MfaSasIntegrationTest {
             null
         }
         fixture.responseFields = { op, fields ->
-            if (op == "PhoneAppAuthentication" && fixture.fetchedAccount == other) {
+            if (op == "PhoneAppCheckForAuthentication") {
+                val padUrl = if (fixture.fetchedAccount == other) "$HOST/poll?route=other" else ""
+                fields.filterNot { it.name == "padUrl" } + MfaXml("padUrl", padUrl)
+            } else if (op == "PhoneAppAuthentication" && fixture.fetchedAccount == other) {
                 fields.filterNot { it.name == "guid" } + listOf(
                     MfaXml("guid", OTHER_GUID), MfaXml("routingHint", "unrelated"))
             } else fields
         }
-        val session = fixture.manager(store).handlePushNotification(auth()).single()
+        val pushUrl = "https://$HOST/push?route=request"
+        val session = fixture.manager(store).handlePushNotification(auth() + ("url" to pushUrl)).single()
         assertEquals(GUID, session.guid)
         assertEquals(account().id, session.registrationId)
         assertEquals(other, store.state.accounts.first())
         val fetches = fixture.requests.filter { it.headers["x-ms-mac-action"] == "PhoneAppAuthentication" }
         assertEquals(2, fetches.size)
         for (request in fetches) {
+            assertEquals(URI(pushUrl), request.endpoint)
             val context = request.fields().child("phoneAppContext")
             assertEquals(GUID, context.value("guid"))
             assertEquals(MfaProof.validation(account().secret, 1234), context.value("oathCode"))

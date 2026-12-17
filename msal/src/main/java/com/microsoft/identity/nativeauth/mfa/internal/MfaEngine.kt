@@ -198,7 +198,7 @@ internal class MfaEngine(
         var firstFailure: MfaProtocolException? = null
         for (account in candidates) {
             try {
-                discover(account.id, guid)?.let { return listOf(it) }
+                discover(account.id, guid, endpoint)?.let { return listOf(it) }
             } catch (error: MfaProtocolException) {
                 if (error.code == MfaErrorCode.STORAGE_FAILURE) throw error
                 if (firstFailure == null) firstFailure = error
@@ -297,7 +297,9 @@ internal class MfaEngine(
         return accounts.mapNotNull { discover(it.id) }.distinctBy { it.guid }
     }
 
-    private suspend fun discover(accountId: String, guid: String = ""): MfaAuthSession? {
+    private suspend fun discover(
+        accountId: String, guid: String = "", pushEndpoint: URI? = null
+    ): MfaAuthSession? {
         // Start each refresh with the latest registration, before discovery reveals the GUID.
         val (account, revision) = mutex.withLock {
             load().accounts.single { it.id == accountId } to ++refreshSequence
@@ -310,11 +312,11 @@ internal class MfaEngine(
                 MfaXml("version", client.appVersion), MfaXml("osVersion", client.osVersion)
             ), account.headers())
         numericSuccess(response.value("checkForAuthenticationResult"), "1")
-        val host = response.value("padUrl")
-        if (host.isEmpty()) return null
+        val padUrl = response.value("padUrl")
+        if (pushEndpoint == null && padUrl.isEmpty()) return null
         requireMfa(response.required("username").equals(account.username, true), MfaErrorCode.UNKNOWN_ACCOUNT)
         val counter = response.required("oathCounter").toLongOrNull() ?: fail(MfaErrorCode.INVALID_RESPONSE)
-        return fetch(guid, account, MfaEndpointPolicy.notification(host),
+        return fetch(guid, account, pushEndpoint ?: MfaEndpointPolicy.notification(padUrl),
             MfaProof.validation(account.secret, counter), revision)
     }
 
