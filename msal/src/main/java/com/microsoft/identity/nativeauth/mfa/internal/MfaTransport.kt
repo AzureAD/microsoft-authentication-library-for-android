@@ -9,7 +9,6 @@ import com.microsoft.identity.common.java.net.UrlConnectionHttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.net.URI
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,10 +17,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
-import okio.BufferedSink
 
 internal class MfaWireRequest(
     val endpoint: URI,
@@ -37,40 +32,35 @@ internal interface MfaTransport {
 internal class MfaHttpTransport(
     private val client: HttpClient = defaultClient(),
     private val requestTimeoutMillis: Long = 45_000,
-    private val graphClient: () -> OkHttpClient = { defaultGraphClient }
+    private val graphClient: () -> HttpClient = { defaultGraphClient }
 ) : MfaTransport {
     override suspend fun send(request: MfaWireRequest): MfaWireResponse = withTimeoutOrNull(requestTimeoutMillis) {
         currentCoroutineContext().ensureActive()
-        if (request.method == HttpClient.HttpMethod.DELETE) {
-            val endpoint = MfaEndpointPolicy.graph(request.endpoint.toString())
+        val isDelete = request.method == HttpClient.HttpMethod.DELETE
+        val url = if (isDelete) {
             requireMfa(request.body.isEmpty())
-            val delete = Request.Builder().url(endpoint.toURL()).delete(emptyOneShotBody).apply {
-                request.headers.forEach { (name, value) -> header(name, value) }
-            }.build()
-            // Never decode an error body or record a user-specific URL in Common HTTP telemetry.
-            val call = graphClient().newCall(delete)
-            execute(call::cancel) {
-                call.execute().use { MfaWireResponse(it.code, ByteArray(0)) }
-            }
+            MfaEndpointPolicy.graph(request.endpoint.toString()).toURL()
         } else {
-            val url = MfaEndpointPolicy.service(request.endpoint.toString()).toURL()
-            val body = request.body.copyOf()
-            val signal = CancellationSignal()
-            execute(signal::cancel) {
-                CancellationSignal.setForCurrentThread(signal)
-                try {
-                    val response = client.method(request.method, url, request.headers, body)
-                    MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8))
-                } finally {
-                    CancellationSignal.clearCurrentThread()
-                }
+            MfaEndpointPolicy.service(request.endpoint.toString()).toURL()
+        }
+        // Common needs a non-null body to enable fixed-length streaming, even for an empty DELETE.
+        val body = request.body.copyOf()
+        val signal = CancellationSignal()
+        execute(signal) {
+            CancellationSignal.setForCurrentThread(signal)
+            try {
+                val http = if (isDelete) graphClient() else client
+                val response = http.method(request.method, url, request.headers, body)
+                MfaWireResponse(response.statusCode, response.body.orEmpty().toByteArray(Charsets.UTF_8))
+            } finally {
+                CancellationSignal.clearCurrentThread()
             }
         }
     } ?: fail(MfaErrorCode.TRANSPORT_FAILURE)
 
-    private suspend fun execute(cancel: () -> Unit, send: () -> MfaWireResponse): MfaWireResponse =
+    private suspend fun execute(signal: CancellationSignal, send: () -> MfaWireResponse): MfaWireResponse =
         suspendCancellableCoroutine { continuation ->
-            continuation.invokeOnCancellation { cancel() }
+            continuation.invokeOnCancellation { signal.cancel() }
             Dispatchers.IO.asExecutor().execute {
                 val result = try {
                     Result.success(send())
@@ -84,28 +74,19 @@ internal class MfaHttpTransport(
         }
 
     companion object {
-        // Even with connection retries off, a 503 with Retry-After: 0 can trigger an HTTP follow-up.
-        // A one-shot, zero-length body forbids replay without putting any payload on the wire.
-        private val emptyOneShotBody = object : RequestBody() {
-            override fun contentType() = null
-            override fun contentLength() = 0L
-            override fun isOneShot() = true
-            override fun writeTo(sink: BufferedSink) = Unit
+        val defaultGraphClient: HttpClient by lazy {
+            clientBuilder().redactRequestUrl(true).skipResponseBody(true).build()
         }
 
-        val defaultGraphClient: OkHttpClient by lazy {
-            OkHttpClient.Builder().retryOnConnectionFailure(false).followRedirects(false)
-                .followSslRedirects(false).connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS).build()
-        }
+        fun defaultClient(): HttpClient = clientBuilder()
+            .maxResponseBodyBytes(MfaXml.LIMIT).strictUtf8Decoding(true).build()
 
-        fun defaultClient(): HttpClient = UrlConnectionHttpClient.builder()
+        private fun clientBuilder() = UrlConnectionHttpClient.builder()
             .retryPolicy(NoRetryPolicy())
             .connectTimeoutMs(15_000).readTimeoutMs(30_000)
             // Fixed-length streaming stops HttpURLConnection from silently resending the body.
             .followRedirects(false).useFixedLengthStreamingMode(true).useCaches(false)
-            .maxResponseBodyBytes(MfaXml.LIMIT).strictUtf8Decoding(true).redactIOExceptionDetails(true)
-            .build()
+            .redactIOExceptionDetails(true)
     }
 }
 
