@@ -24,6 +24,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.microsoft.identity.common.crypto.AndroidAuthSdkStorageEncryptionManager
 import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
@@ -53,9 +54,15 @@ class EncryptedMfaStoreTest {
             store.saveConfirmedDeletion(guarded)
             assertEquals(guarded, EncryptedMfaStore(context, file.name).load())
             json.addProperty("version", 2)
-            file.writeBytes(crypto.encrypt(json.toString().toByteArray()))
-            val failure = runCatching { store.load() }.exceptionOrNull()
-            assertEquals(MfaErrorCode.STORAGE_FAILURE, (failure as? MfaProtocolException)?.code)
+            suspend fun assertRejected(reason: String) {
+                file.writeBytes(crypto.encrypt(json.toString().toByteArray()))
+                val failure = runCatching { store.load() }.exceptionOrNull()
+                assertEquals(reason, MfaErrorCode.STORAGE_FAILURE, (failure as? MfaProtocolException)?.code)
+            }
+            assertRejected("missing guards")
+            // Gson could coerce this number to a valid 64-character digest after shape validation.
+            json.add("deletedUpdateRoutes", JsonArray().apply { add("12".repeat(32).toBigInteger()) })
+            assertRejected("numeric guard")
         } finally {
             file.delete()
         }

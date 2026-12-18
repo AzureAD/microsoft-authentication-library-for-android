@@ -39,6 +39,24 @@ private const val OTHER_ID = "44444444-4444-4444-8444-444444444444"
 
 class MfaDeletionTest {
     @Test
+    fun `stored deletion guards reject inconsistent versions and malformed digests`() {
+        val digest = "ab".repeat(32)
+        val guarded = MfaStoredState(version = 2, deletedUpdateRoutes = setOf(digest))
+        val invalidStates = mapOf(
+            "v1 with guards" to guarded.copy(version = 1),
+            "v2 without guards" to guarded.copy(deletedUpdateRoutes = emptySet()),
+            "short digest" to guarded.copy(deletedUpdateRoutes = setOf(digest.dropLast(1))),
+            "long digest" to guarded.copy(deletedUpdateRoutes = setOf(digest + "0")),
+            "uppercase digest" to guarded.copy(deletedUpdateRoutes = setOf(digest.uppercase())),
+            "non-hex among valid digests" to guarded.copy(deletedUpdateRoutes = setOf(digest, "g".repeat(64)))
+        )
+        for ((case, state) in invalidStates) {
+            val failure = runCatching { state.validate() }.exceptionOrNull()
+            assertEquals(case, MfaErrorCode.STORAGE_FAILURE, (failure as? MfaProtocolException)?.code)
+        }
+    }
+
+    @Test
     fun `confirmed deletion removes only the selected registration after one authorized Graph DELETE`() = runBlocking {
         for (status in listOf(204, 404)) {
             val fixture = MfaTestFixture()
