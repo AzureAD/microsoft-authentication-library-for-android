@@ -49,6 +49,7 @@ private fun CancellationException.wrapsRequest(request: CancellationException): 
 }
 
 @JvmSynthetic
+@OptIn(ExperimentalMfaApi::class)
 internal fun <T> launchMfaOperation(
     callback: MfaCallback<T>,
     context: CoroutineContext = Dispatchers.IO,

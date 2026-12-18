@@ -3,12 +3,12 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
-/** Marks MFA APIs that are not ready for production use. */
+/** Requires Kotlin callers to opt in to experimental MFA APIs that are not ready for production use. */
 @MustBeDocumented
 @Retention(AnnotationRetention.BINARY)
 @RequiresOptIn(
-    level = RequiresOptIn.Level.WARNING,
-    message = "Warning: This API is experimental. It may be changed in the future without notice. " +
-        "Do not use in production applications."
+    level = RequiresOptIn.Level.ERROR,
+    message = "This MFA API is experimental and may change without notice. " +
+        "Use @OptIn(ExperimentalMfaApi::class) to opt in. Do not use in production applications."
 )
 annotation class ExperimentalMfaApi
