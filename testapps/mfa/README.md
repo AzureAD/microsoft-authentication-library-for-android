@@ -7,7 +7,7 @@ It does not sign in to a relying app or issue its token.
 Use a separate browser to verify that the *same* sign-in reached the protected page
 after approval, or was rejected after denial.
 
-**Testing branch, not a live pass.** The host at `d3dd965e8` uses Graph deletion
+**Testing branch, not a live pass.** The existing POC host uses Graph deletion
 from AzureAD/microsoft-authentication-library-for-android#2674 (`ad8ad1b7d`) and
 the enrollment and token delta from AzureAD/microsoft-authentication-library-for-android#2678
 (`8df94696f` to `5bc1eb562`), with Common `c643c72a6`. Use EEID pairing data,
@@ -69,6 +69,9 @@ owner-provisioned *different dedicated sample package*, pass the same
 not provision the package or change its signer. Open **MFA PoC - Live**.
 
 ## Live checklist
+
+Download [the 15-case checklist](Android-MFA-Live-SAS.html) and open it in a browser.
+Run cases 01, 02, 04 and 05 first. Save deletion for last.
 
 Use two disposable accounts, A and B, in the provisioned tenant and keep another
 working sign-in method for each before testing deletion.

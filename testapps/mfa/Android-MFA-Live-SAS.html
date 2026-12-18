@@ -1,0 +1,148 @@
+<!doctype html>
+<!-- Copyright (c) Microsoft Corporation. All rights reserved. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android MFA with live SAS — tester checklist</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 16px/1.5 "Segoe UI", Arial, sans-serif; color: #24292c; margin: 2rem auto; padding: 0 1.5rem; max-width: 70rem; }
+  h1 { color: #005a9e; border-bottom: 3px solid #0078d4; line-height: 1.2; padding-bottom: .45em; }
+  h2 { color: #005a9e; margin: 2.4rem 0 .4rem; }
+  h3 { color: #1065a4; margin: 1.6rem 0 .4rem; border-bottom: 1px solid #becad2; }
+  p, ul, ol { margin: .55rem 0; } li + li { margin-top: .35rem; } a { color: #005a9e; }
+  .header-info { font-size: .92em; color: #41515b; } .tag { background: #e8f4fd; color: #084b76; padding: .12em .55em; border-radius: .2em; font-size: .85em; }
+  .prereq, .gate { padding: .7rem 1rem; margin: 1rem 0; background: #fff8df; border-left: 4px solid #a36900; }
+  .gate { background: #eaf5fb; border-color: #0078d4; }
+  table { width: 100%; border-collapse: collapse; margin: .6rem 0 1rem; }
+  th, td { padding: .5rem .65rem; border: 1px solid #bccbd3; vertical-align: top; text-align: left; }
+  th { background: #005a9e; color: white; } tbody tr:nth-child(even) { background: #f5f8fa; }
+  .case th:first-child { width: 3.2em; } .case th:nth-child(2) { width: 46%; }
+  code, pre { font-family: Consolas, monospace; font-size: .91em; overflow-wrap: anywhere; }
+  pre { background: #f4f6f7; border-left: 3px solid #889aa5; padding: .65rem 1rem; white-space: pre-wrap; }
+  .sources { font-size: .9em; } .case { margin: 1.2em 0; }
+  .card { border-left: 3px solid #becad2; padding-left: 1rem; margin-bottom: 1.4rem; }
+  .card h3 { border: 0; } .card ol { padding-left: 1.5rem; }
+  summary { cursor: pointer; color: #005a9e; font-weight: 600; }
+  @page { margin: 14mm; }
+  @media print {
+    body { margin: 0; padding: 0; max-width: none; font-size: 10pt; line-height: 1.33; }
+    h2 { margin-top: 1.1em; } h3 { margin-top: .7em; }
+    h1, h2, h3, .case > p { break-after: avoid; } .case, tr, pre, .prereq, .gate { break-inside: avoid; }
+    thead { display: table-header-group; } th { background: #edf2f6; color: black; }
+    th, td { padding: .32em .45em; } a { color: inherit; } nav { display: none; }
+    .card { break-inside: avoid; } details:not([open]) { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+<h1>Test Android MFA with live SAS</h1>
+<p>Use the <strong>phone</strong> for MFA and a <strong>separate computer</strong> to start sign-ins and check results. No coding is needed.</p>
+</header>
+<main>
+<section aria-labelledby="start">
+<h2 id="start">Before you start</h2>
+<p><b>Use this build:</b> <a href="https://github.com/AzureAD/microsoft-authentication-library-for-android/blob/djanardhan/live-checklist-msal-2653/testapps/mfa/README.md">Live Debug setup and install</a> · branch <code>djanardhan/live-checklist-msal-2653</code>. Do not use the old POC APK.</p>
+<p class="gate"><b>Check availability separately.</b> Start enrollment when registration is deployed. Wait for sign-in deployment before testing decisions. Delete uses Microsoft Graph and needs separate permission. Mark unavailable cases <b>Blocked</b>, not failed.</p>
+<ol>
+<li>Get these from the test owner: a lab phone with the approved <b>MFA PoC - Live</b> build installed, a disposable account, the enrollment link, the sign-in link, the name of the protected page you should reach, and how long to wait for each result.</li>
+<li>Ask the owner to confirm that the build uses the current MSAL SDK, not the old POC library, and that real SAS and Firebase delivery are enabled. If not, record <b>Blocked</b>. Do not use the Mock build.</li>
+<li>For each new sign-in, close the previous private browser session, open a fresh one, visit the sign-in link, sign in with the lab account and select the enrolled method if asked. Stop when you see the number. If you land directly on the protected page, no MFA was tested.</li>
+</ol>
+<p><b>First run:</b> 01 Setup → 02 Enroll → 04 Approve → 05 Deny. Keep the phone enrolled for 06–11. Use a separate assignment for 12. Test deletion last (13–15). Keep a backup sign-in method.</p>
+</section>
+<section aria-labelledby="manual">
+<h2 id="manual">Manual test cases</h2>
+<article class="card"><h3>01 · Set up the phone</h3><ol>
+<li>Open <b>MFA PoC - Live</b>. On Android 13 or later, tap <b>Allow visible notifications</b> and allow the system prompt.</li>
+<li>Wait for push setup to finish. Tap <b>Refresh accounts / pull requests</b>.</li>
+<li>Tap <b>Sign in with MSAL</b>. Select lab account A and finish sign-in.</li>
+</ol><p><b>Pass:</b> Push setup succeeds and A is selected. Signing in alone does not add an MFA method.</p></article>
+<article class="card"><h3>02 · Enroll with QR text</h3><ol>
+<li><b>Browser:</b> Open the enrollment link, sign in and choose the authenticator method. Obtain the fresh QR's decoded text using the lab's approved process. The phone app does not scan QR images.</li>
+<li><b>Phone:</b> Under <b>Add work or school account</b>, paste it into <b>Paste activation QR text (not a camera scanner)</b>. Tap <b>Register QR text</b> once. Keep the app open.</li>
+<li><b>Browser:</b> Finish enrollment. On the phone tap <b>Refresh accounts / pull requests</b>. Have the owner verify the method on the service.</li>
+</ol><p><b>Pass:</b> The browser finishes enrollment, the phone lists the account once, and the service shows the new method. A phone row alone is not a pass.</p></article>
+<article class="card"><h3>03 · Enroll with an activation code instead</h3><p><b>Start with:</b> A separate clean assignment and a service that offers manual setup. Otherwise mark Blocked.</p><ol>
+<li><b>Phone:</b> Tap <b>Sign in with MSAL</b> and choose B. <b>Browser:</b> Start enrollment as B and choose manual setup. Get a fresh activation code and URL.</li>
+<li><b>Phone:</b> Enter them in <b>Activation code</b> and <b>Activation URL</b>. Tap <b>Register manual activation</b> once.</li>
+<li>Finish enrollment in the browser, refresh the phone, and have the owner check the service.</li>
+</ol><p><b>Pass:</b> The same account has one confirmed method on the phone and on the service.</p></article>
+<article class="card"><h3>04 · Approve a sign-in from a push</h3><ol>
+<li><b>Phone:</b> Keep the app open. <b>Browser:</b> Start a fresh sign-in and leave the number on screen.</li>
+<li><b>Phone:</b> Without tapping Refresh, wait for the account's request under <b>Pending sign-ins</b>. Enter the browser number in <b>Number shown in your browser</b>. Tap <b>Approve</b> once.</li>
+<li><b>Browser:</b> Finish that same sign-in and open the expected protected page.</li>
+</ol><p><b>Pass:</b> The phone reports approval <em>and</em> the browser opens the protected page for the lab account.</p></article>
+<article class="card"><h3>05 · Find a request by refreshing, then deny it</h3><ol>
+<li><b>Phone:</b> Turn on airplane mode and turn Wi-Fi off. <b>Browser:</b> Start a fresh sign-in on the other device.</li>
+<li><b>Phone:</b> Restore connectivity. Tap <b>Refresh accounts / pull requests</b>. Verify the app's pull indicator reports the request. If a queued push wins the race and you cannot verify a pull, mark the pull check Blocked and ask the owner to delay delivery for a new attempt.</li>
+<li>Leave the number blank. Tap <b>Deny</b> once. Look at the same browser attempt; do not choose another sign-in method.</li>
+</ol><p><b>Pass:</b> The pull finds the request, the phone reports denial, and the browser shows rejection or the owner confirms the attempt was rejected. Just waiting in the browser is not proof.</p></article>
+<article class="card"><h3>06 · Tap a notification after the app restarts</h3><ol>
+<li>Start a fresh sign-in. Wait for its notification. Enter the number on the phone but do not tap Approve. Rotate the screen, then press Home.</li>
+<li>Ask the test owner to stop the background app process <em>without</em> force-stopping it, clearing data or dismissing the notification. Tap the original notification.</li>
+<li>Check the reopened request and the still-waiting browser. Tap <b>Deny</b> and check the browser result.</li>
+</ol><p><b>Pass:</b> The same request opens, the number is blank, and tapping the notification does not sign anyone in. Only the explicit denial ends the attempt.</p></article>
+<article class="card"><h3>07 · Receive a push after the phone's push token changes</h3><ol>
+<li>With the phone enrolled, ask the owner to trigger a real token change for this installation. Do not reinstall the app or clear data. If the owner cannot trigger it, mark Blocked.</li>
+<li>Wait for the app to report the update <b>completed</b>. Confirm the same registration is still listed.</li>
+<li>Start a fresh sign-in. Without refreshing, wait for the push and approve as in case 04.</li>
+</ol><p><b>Pass:</b> A new push arrives and the browser signs in without enrolling the phone again.</p></article>
+<article class="card"><h3>08 · Try an empty number, then a wrong number</h3><ol>
+<li>Check with the owner that a wrong-number attempt is allowed. Start a fresh sign-in. Leave the number blank and try <b>Approve</b>.</li>
+<li>Verify the button is disabled or the app asks for a number. Close that attempt with the owner. Start a new sign-in.</li>
+<li>Enter a different, valid-format number from the one shown and tap <b>Approve</b> once. Do not retry.</li>
+</ol><p><b>Pass:</b> Blank input does not submit. Wrong input does not sign in; the phone reports an error, not approval or a user-selected denial.</p></article>
+<article class="card"><h3>09 · See the same request twice</h3><ol>
+<li>Start a fresh sign-in and wait for its push. Tap <b>Refresh accounts / pull requests</b> twice.</li>
+<li>Check the list. On the request, quickly tap <b>Deny</b> twice. Ask the owner to check the decision count for this attempt.</li>
+</ol><p><b>Pass:</b> One request, one submitted decision, one rejected browser attempt. If the count cannot be verified, record that check as Blocked.</p></article>
+<article class="card"><h3>10 · Refresh while the phone is offline</h3><ol>
+<li>With a confirmed account on the phone, turn on airplane mode and disable Wi-Fi.</li>
+<li>Tap <b>Refresh accounts / pull requests</b>. Read the account list and the request status separately.</li>
+<li>Restore connectivity. Tap the same button again.</li>
+</ol><p><b>Pass:</b> The saved account remains. The offline request check shows an error rather than saying there were no requests. The online refresh succeeds.</p></article>
+<article class="card"><h3>11 · Keep two accounts' requests separate</h3><p><b>Start with:</b> Two owner-provisioned accounts on the phone. Otherwise mark Blocked.</p><ol>
+<li>Start a sign-in for A and another for B in separate browser profiles or devices. Keep both number prompts open.</li>
+<li>On the phone, tap <b>Deny</b> on A's request. Check that A is rejected and B is still waiting.</li>
+<li>On B's row, enter B's browser number and tap <b>Approve</b>. Check B's browser.</li>
+</ol><p><b>Pass:</b> Only B reaches its protected page. Stop testing immediately if an action affects the wrong account.</p></article>
+</section>
+<section aria-label="Same-device setup and removal">
+<article class="card"><h3>12 · Enroll on the same phone</h3><ol>
+<li>Use a clean assignment. Tap <b>Sign in with MSAL</b> and select that account. Tap <b>Open Entra in WebView</b> and sign in as the same account.</li>
+<li>On <b>Pair your account</b>, choose <b>Set up using this device</b>. This is a demo button, not proof of live portal support. If unavailable, mark Blocked. Tap <b>Continue</b> and wait for enrollment to finish.</li>
+<li>Return to the original website, tap <b>Next</b> and finish setup. Refresh the account list.</li>
+</ol><p><b>Pass:</b> Setup finishes and the method appears once on the phone and service.</p></article>
+<article class="card"><h3>13 · Cancel deletion</h3><ol>
+<li>Finish pending sign-ins. Verify that A has a working backup sign-in method. Check A's method on the phone and in the browser's security settings.</li>
+<li>On A's row tap <b>Delete MFA method</b>. Check the account and method. Tap <b>Cancel</b>. Refresh both lists.</li>
+</ol><p><b>Pass:</b> No authorization starts. The method remains in both places.</p></article>
+<article class="card"><h3>14 · Delete only A's MFA method</h3><ol>
+<li>Get permission for real deletion. Stop if you lack a backup or cannot identify the exact method.</li>
+<li>On A's row tap <b>Delete MFA method</b>. Check the method, tap <b>Delete</b> once and complete any verification as A. If the browser asks for a push on this phone, open the matching request, approve it and return to the browser.</li>
+<li>Reopen the app and refresh A's security settings in the browser. If B is enrolled, repeat case 04 for B.</li>
+</ol><p><b>Pass:</b> A's method is absent on both sides. A's user account still exists. B's method still works.</p>
+<p><b>If interrupted:</b> Do not retry blindly. Check the service with the owner. Cancellation, rejection or an uncertain result must not show success.</p></article>
+<article class="card"><h3>15 · Re-enroll after deletion</h3><ol>
+<li>Tap <b>Sign in with MSAL</b> and select A. Repeat 02 with fresh setup data. Never reuse the old QR code.</li>
+<li>Repeat 04 for A. Check that any other enrolled accounts are unchanged.</li>
+</ol><p><b>Pass:</b> A has one replacement method and can approve a new sign-in.</p></article>
+</section>
+<section aria-labelledby="record"><h2 id="record">Record the result</h2>
+<p>Copy one line per case: <code>Case __ | build __ | phone showed __ | browser showed __ | Pass / Fail / Blocked | issue or owner __</code>.</p>
+<p><b>Fail</b> if a supported step gives the wrong result. <b>Blocked</b> if a prerequisite is missing or the result cannot be verified. Do not record numbers, tokens, QR text, account details or raw screenshots. After testing, ask the owner to retire the test methods before clearing the app. Restore notification and network settings.</p>
+</section>
+<details><summary>Build and service setup for the test owner</summary>
+<p>Follow the linked README. Verify the approved package, signer, redirect, Firebase routing, tenant and customer Entra application ID. Do not infer the customer ID from the package or Firebase. Run the automated checks before handoff. Mock responses do not prove delivery, sign-in or deletion.</p>
+<ul>
+<li>Activation: <code>/eeid/activatev2/{entropy}/{targetEndpoint}/PfPaWs.asmx</code></li>
+<li>Callbacks, token changes and sign-in: <code>/eeid/mac/MobileAppCommunicator.svc</code>. Do not use legacy routes.</li>
+<li>Delete: Microsoft Graph, delegated <code>UserAuthenticationMethod.ReadWrite</code> with <code>ngcmfa</code> for the matching account in a supported commercial tenant.</li>
+</ul>
+</details>
+</main>
+</body>
+</html>
