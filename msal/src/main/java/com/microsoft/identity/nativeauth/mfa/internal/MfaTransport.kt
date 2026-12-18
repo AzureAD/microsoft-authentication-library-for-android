@@ -80,8 +80,8 @@ internal class UrlConnectionMfaTransport(
         fun defaultClient(): HttpClient = clientBuilder()
             .maxResponseBodyBytes(MfaXml.LIMIT).strictUtf8Decoding(true).build()
 
-        // Graph method URLs contain account identifiers. Only the status is used, so no body limits apply.
-        fun defaultGraphClient(): HttpClient = clientBuilder().redactRequestUrl(true).build()
+        // Graph uses only the status, so a 404 body must never fail on size or decoding limits.
+        fun defaultGraphClient(): HttpClient = clientBuilder().build()
 
         private fun clientBuilder() = UrlConnectionHttpClient.builder()
             .retryPolicy(NoRetryPolicy())
