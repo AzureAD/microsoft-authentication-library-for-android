@@ -398,9 +398,11 @@ internal class MfaEngine(
             return accept(response, guid, id, expected, revision, pinned, target)
         } catch (error: MfaProtocolException) {
             // Any received response that fails validation, including its GUID, rejects the requested
-            // request; an untrusted response GUID is used only for discovery. Transport failures carry no verdict.
+            // request; an untrusted response GUID is used only for discovery. Transport failures
+            // and local write conflicts carry no verdict.
             val rejected = guid.ifEmpty { id }
-            if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE) {
+            if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE &&
+                error.code != MfaErrorCode.OPERATION_IN_PROGRESS) {
                 withContext(NonCancellable) {
                     mutex.withLock {
                         val current = snapshot?.accounts?.singleOrNull { it.id == expected.id }
@@ -670,6 +672,9 @@ internal class MfaEngine(
     private suspend fun commit(next: MfaStoredState) = withContext(NonCancellable) {
         requireMfa(!storageFailed && cleanupToRetry == null, MfaErrorCode.STORAGE_FAILURE)
         if (next == snapshot) return@withContext
+        // All registrations share one file. An uncertain write would prevent even confirmed
+        // deletion cleanup from being saved or retried.
+        requireMfa(submittedDeletion == null, MfaErrorCode.OPERATION_IN_PROGRESS)
         next.validate()
         try {
             store.save(next)

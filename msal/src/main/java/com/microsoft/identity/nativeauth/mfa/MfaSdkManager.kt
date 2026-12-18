@@ -195,7 +195,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      *
      * Retrieval and decisions remain available while the provider acquires a token. A decision in
      * flight for the registration prevents deletion; once deletion is sent, decisions for it,
-     * enrollment, push-token updates and another deletion fail until it finishes.
+     * enrollment, push-token updates and another deletion fail until it finishes. Operations on
+     * any registration that need to write the shared store also fail with OPERATION_IN_PROGRESS
+     * during this interval and can be retried afterward.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.

@@ -448,6 +448,40 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `another registration cannot consume the recoverable save during Graph deletion`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account().copy(endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+        val other = account("other")
+        fixture.fetchedAccount = other
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target, other)))
+        val manager = fixture.manager(store)
+        val provider = Provider { token() }
+        var saves = 0
+        store.beforeSave = {
+            if (++saves == 1) throw MfaProtocolException(MfaErrorCode.STORAGE_FAILURE)
+        }
+        val release = CompletableDeferred<Unit>()
+        fixture.graphDelete = {
+            release.await()
+            MfaWireResponse(204, byteArrayOf())
+        }
+        val deletion = async { error { manager.deleteAuthMethod(target.id, provider) } }
+        try {
+            fixture.await(GRAPH_DELETE)
+            assertEquals("OPERATION_IN_PROGRESS", error { manager.handlePushNotification(auth()) }.errorMessage)
+            assertEquals(0, saves)
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals("STORAGE_FAILURE", deletion.await().errorMessage)
+        manager.deleteAuthMethod(target.id, provider)
+        assertEquals(listOf(other), store.state.accounts)
+        assertEquals(1, provider.requests.size)
+        assertEquals(1, fixture.requests.count { it.method == HttpClient.HttpMethod.DELETE })
+        assertEquals(other.id, manager.handlePushNotification(auth()).single().registrationId)
+    }
+
+    @Test
     fun `submitted deletion blocks conflicting work and finishes cleanup after cancellation`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
