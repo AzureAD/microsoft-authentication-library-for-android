@@ -11,7 +11,8 @@ package com.microsoft.identity.nativeauth.mfa
  * rollback. Coroutine cancellation propagates separately and unchanged.
  *
  * SDK errors never embed raw underlying errors, responses, claims, notification payloads or credentials.
- *
+ * Token-provider errors are not SDK errors: they propagate unchanged without SDK wrapping,
+ * classification or logging, and the host handles them around the consuming call.
  *
  * Warning: This API is experimental. It may be changed in the future without notice.
  * Do not use in production applications.
@@ -19,12 +20,15 @@ package com.microsoft.identity.nativeauth.mfa
  * the inherited [message]. Do not parse it for control flow.
  * @property correlationId SDK-generated operation correlation ID, including for local failures.
  * Not a server-generated error field or an authentication-session GUID.
+ * @property registrationIdsRequiringReenrollment Local registration IDs that need re-enrollment
+ * for token rotation. Empty for other failures. Never log these identifiers.
  */
 @ExperimentalMfaApi
 class MfaSdkException private constructor(
     private val type: MfaErrorType,
     val errorMessage: String?,
-    val correlationId: String
+    val correlationId: String,
+    val registrationIdsRequiringReenrollment: List<String>
 ) : Exception(errorMessage, null) {
     /**
      * A required push token has not been supplied. Supply it through updatePushRegistration.
@@ -37,6 +41,12 @@ class MfaSdkException private constructor(
      * An empty list is successful; storage failures and in-flight context mismatches do not qualify.
      */
     fun isRegistrationNotFound(): Boolean = type == MfaErrorType.REGISTRATION_NOT_FOUND
+
+    /**
+     * Token rotation requires re-enrollment of [registrationIdsRequiringReenrollment].
+     * Follow the recovery steps in [MfaSdkManager.updatePushRegistration].
+     */
+    fun isReenrollmentRequired(): Boolean = type == MfaErrorType.REENROLLMENT_REQUIRED
 
     /**
      * An authoritative outcome establishes that the session is unusable. Discard it.
@@ -52,7 +62,7 @@ class MfaSdkException private constructor(
     fun isInvalidCode(): Boolean = type == MfaErrorType.INVALID_CODE
 
     /**
-     * The SDK detected that a successful token-provider result belongs to a different account.
+     * The activation identity or a successful token-provider result belongs to a different account.
      * Ask the user to sign in with the account for the requested registration. Provider failures
      * and internal account-association failures do not qualify.
      */
@@ -61,7 +71,8 @@ class MfaSdkException private constructor(
     /**
      * No supported application recovery is established. End the operation and record safe diagnostics.
      * Includes protocol, storage, configuration, busy/partial-write and uncertain-outcome failures,
-     * unclassified service errors and internal notification/account-association failures.
+     * unclassified service errors, internal notification/account-association failures and invalid
+     * returned token-provider data, but not provider-thrown errors.
      * Do not automatically retry; this classification does not establish permanent failure.
      */
     fun isGeneralError(): Boolean = type == MfaErrorType.GENERAL_ERROR
@@ -71,14 +82,17 @@ class MfaSdkException private constructor(
         internal fun create(
             type: MfaErrorType,
             errorMessage: String?,
-            correlationId: String
-        ): MfaSdkException = MfaSdkException(type, errorMessage, correlationId)
+            correlationId: String,
+            registrationIdsRequiringReenrollment: List<String> = emptyList()
+        ): MfaSdkException = MfaSdkException(type, errorMessage, correlationId,
+            java.util.Collections.unmodifiableList(registrationIdsRequiringReenrollment.toList()))
     }
 }
 
 internal enum class MfaErrorType {
     PUSH_TOKEN_MISSING,
     REGISTRATION_NOT_FOUND,
+    REENROLLMENT_REQUIRED,
     INVALID_CHALLENGE,
     INVALID_CODE,
     GENERAL_ERROR,

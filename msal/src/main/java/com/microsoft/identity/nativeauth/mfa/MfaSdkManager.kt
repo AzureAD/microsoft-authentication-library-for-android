@@ -8,11 +8,12 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.os.Process
+import com.microsoft.identity.client.tokenprovider.TokenProvider
 import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaServiceClient
-import com.microsoft.identity.nativeauth.mfa.internal.OkHttpMfaTransport
+import com.microsoft.identity.nativeauth.mfa.internal.UrlConnectionMfaTransport
 import com.microsoft.identity.nativeauth.mfa.internal.mfaOperation
 import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
 
@@ -20,13 +21,14 @@ import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
  * Registers MFA accounts and responds to sign-in requests using the hosting app's push delivery.
  *
  * Uses encrypted, application-private storage and trusted commercial-cloud service endpoints.
- * The host owns FCM registration, notification delivery and user interaction. A validation-only
- * service response is not a successful workflow. No Graph deletion or token acquisition is provided.
- * A failed storage commit disables further stateful work on this manager for the process lifetime:
- * the on-disk state may have advanced, and continuing from a cached snapshot is unsafe.
+ * The host owns FCM registration, notification delivery, user interaction and, for deletion,
+ * token acquisition. A validation-only service response is not a successful workflow.
+ * A failed storage commit disables further stateful work: the on-disk state may have advanced.
+ * The only exception is retrying the exact local cleanup for a confirmed [deleteAuthMethod].
  *
- * SDK-originated errors use the same five classifiers across operations. Cancellation remains
+ * SDK-originated errors use the same six classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
+ * Token-provider errors are host-owned and propagate unchanged.
  * Run all MFA operations in the application's manifest-declared default process. If a push
  * service runs in another process, forward the notification or token to the default process
  * instead of calling this SDK there. A non-owner or unidentified process gets a general
@@ -56,6 +58,13 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
      *
+     * If [MfaSdkException.isReenrollmentRequired] is true, the new push token is already stored.
+     * For each ID in [MfaSdkException.registrationIdsRequiringReenrollment], use [registerAuthMethod]
+     * with fresh activation material and the enrollment's Entra client ID. If the returned ID
+     * differs, use [deleteAuthMethod] to remove the old method after confirming the replacement.
+     * Otherwise the obsolete method still blocks rotation. A reused ID needs no deletion.
+     * After recovery, call [updatePushRegistration] again with the current token.
+     *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param deviceToken Opaque raw FCM token. Never log it.
@@ -71,7 +80,13 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * input; begins activation and processes validation pushes concurrently through
      * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
      * the notification tenant ID (if supplied), then confirm with the service and persist locally
-     * before returning display metadata.
+     * before returning display metadata. The validation push may omit its username; the identity
+     * returned by activation must match [MfaRegistrationParameters.expectedAccount] (otherwise
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]) and is stored, and a non-blank
+     * conflicting username still fails. Validation-push metadata is used only if that push was
+     * answered while activation was in progress.
+     * If SAS reuses the ID for the same account, replace its
+     * credentials and invalidate that registration's outstanding local sessions.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost
      * confirmation responses and local-save failures may leave an activated remote method.
@@ -104,10 +119,10 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Handles an FCM data message without presenting UI or submitting a user decision.
      *
      * Validates recognized MFA fields and their account/pending-operation context.
-     * Authentication notifications retrieve sessions; enrollment/token-update validation completes
-     * the corresponding pending operation and returns no sessions. Forward validation pushes even
-     * while registration or token update is pending. Unrelated notifications return an empty list
-     * without a service call; malformed or mismatched MFA input throws rather than appearing empty.
+     * Authentication notifications retrieve sessions from the service on every delivery.
+     * Forward validation pushes while registration or token update is pending. They complete
+     * the corresponding operation and return no sessions. Unrelated notifications return an empty
+     * list without a service call; malformed or mismatched MFA input throws instead.
      *
      * Returned sessions support both approval and denial; unsupported policy fails retrieval.
      * On delivery, pass the FCM data map. For each returned session, copy its entire
@@ -127,8 +142,10 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
     /**
      * Retrieves pending sessions, deduplicated by GUID, for locally registered accounts.
      *
-     * No accounts means no service calls. An account check/fetch failure or
-     * unsupported policy throws instead of returning misleading empty or partial results.
+     * No accounts means no service calls. A no-pending result skips only that account.
+     * An account check/fetch failure or unsupported policy throws instead of returning misleading
+     * empty or partial results.
+     * Polling refreshes known requests without replacing the session objects issued by this manager.
      * Every returned session supports approval and denial, subject to current service validation.
      * Retain the original session for [respond]; the host owns presentation.
      *
@@ -163,6 +180,44 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      */
     suspend fun respond(session: MfaAuthSession, action: MfaAction): MfaDecision =
         mfaOperation { engine.respond(session, action) }
+
+    /**
+     * Deletes a registered authentication method through Microsoft Graph, then removes it locally.
+     *
+     * Supports commercial-cloud registrations. Asks [tokenProvider] for a delegated token for the
+     * registration's tenant authority with the Graph UserAuthenticationMethod.ReadWrite scope and
+     * essential ngcmfa claims; Graph enforces recent strong authentication. If acquisition throws,
+     * that exact error propagates without wrapping, classification or logging, and no request is sent.
+     * The returned tenant and object must match the registration; a mismatch reports
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]. A missing or non-commercial authority
+     * host or an unusable, expired, non-Bearer or insufficiently scoped token is a general error.
+     * The access token is not decoded or stored.
+     *
+     * Only HTTP 204 or 404 removes the local registration and invalidates its sessions. Other
+     * responses throw and retain local data, without automatic retry or local-only removal. A
+     * transport failure or timeout leaves the remote outcome unknown; a later call can reconcile an
+     * already-deleted method through 404. Once the request is sent, cancellation waits for the
+     * bounded response and local cleanup. If saving fails, retry the same ID on this manager to
+     * finish only that save, without acquiring another token or contacting Graph. Other stateful
+     * work cannot proceed until that snapshot is durable. After restart, a still-listed method
+     * can be reconciled through Graph.
+     * Other registrations, the push token, replay protection and the host's sign-in state are unchanged.
+     * If a deleted registration had an uncertain push-token update, updates that could receive
+     * its late validation push remain blocked, even after restart.
+     *
+     * Retrieval and decisions remain available while the provider acquires a token. A decision in
+     * flight for the registration prevents deletion; once deletion is sent, decisions for it,
+     * enrollment, push-token updates and another deletion fail until it finishes.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     * @param registrationId Identifier returned by enrollment or [registeredAuthMethods].
+     * @param tokenProvider Host provider, such as browser-based MSAL mapped with
+     * [com.microsoft.identity.client.tokenprovider.TokenProviderResult.from].
+     * @throws MfaSdkException If the registration, token, Graph response or persistence is invalid.
+     */
+    suspend fun deleteAuthMethod(registrationId: String, tokenProvider: TokenProvider): Unit =
+        mfaOperation { engine.deleteAuthMethod(registrationId, tokenProvider) }
 
     /**
      * Java variant of [updatePushRegistration]; completion follows [MfaCallback]'s background contract.
@@ -225,6 +280,19 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
         callback: MfaCallback<MfaDecision>
     ): MfaOperation = launchMfaOperation(callback) { respond(session, action) }
 
+    /**
+     * Java variant of [deleteAuthMethod]; delegates to the same suspend operation. Adapt a Java
+     * provider with [TokenProvider.from].
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
+    fun deleteAuthMethod(
+        registrationId: String,
+        tokenProvider: TokenProvider,
+        callback: MfaCallback<Void?>
+    ): MfaOperation = launchMfaOperation(callback) { deleteAuthMethod(registrationId, tokenProvider); null }
+
     /** Factory for the hosting application's manager. */
     companion object {
         private val instances = HashMap<String, MfaSdkManager>()
@@ -248,9 +316,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
                         @Suppress("DEPRECATION")
                         val info = app.packageManager.getPackageInfo(app.packageName, 0)
                         @Suppress("DEPRECATION")
-                        val version = info.versionName ?: info.versionCode.toString()
+                        val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
                         MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
-                            MfaServiceClient(OkHttpMfaTransport(), app.packageName, version,
+                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
                                 Build.VERSION.RELEASE, Build.MODEL))
                     }
                 }

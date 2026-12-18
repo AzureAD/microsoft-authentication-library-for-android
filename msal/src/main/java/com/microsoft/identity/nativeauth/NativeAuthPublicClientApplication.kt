@@ -24,6 +24,7 @@
 package com.microsoft.identity.nativeauth
 
 import com.microsoft.identity.nativeauth.statemachine.states.toRegistrationResult
+import com.microsoft.identity.nativeauth.statemachine.states.toExistingAccountResult
 
 import android.content.Context
 import com.microsoft.identity.client.AccountAdapter
@@ -72,8 +73,11 @@ import com.microsoft.identity.common.nativeauth.internal.commands.SignUpStartCom
 import com.microsoft.identity.common.nativeauth.internal.controllers.NativeAuthMsalController
 import com.microsoft.identity.common.nativeauth.internal.controllers.v2.NativeAuthV2FlowController
 import com.microsoft.identity.nativeauth.parameters.NativeAuthResetPasswordParameters
+import com.microsoft.identity.nativeauth.parameters.NativeAuthResetPasswordParametersV2
 import com.microsoft.identity.nativeauth.parameters.NativeAuthSignInParameters
+import com.microsoft.identity.nativeauth.parameters.NativeAuthSignInParametersV2
 import com.microsoft.identity.nativeauth.parameters.NativeAuthSignUpParameters
+import com.microsoft.identity.nativeauth.parameters.NativeAuthSignUpParametersV2
 import com.microsoft.identity.nativeauth.statemachine.errors.ErrorTypes
 import com.microsoft.identity.nativeauth.statemachine.errors.GetAccountError
 import com.microsoft.identity.nativeauth.statemachine.errors.NativeAuthErrorV2
@@ -89,13 +93,12 @@ import com.microsoft.identity.nativeauth.statemachine.results.ResetPasswordStart
 import com.microsoft.identity.nativeauth.statemachine.results.SignInResult
 import com.microsoft.identity.nativeauth.statemachine.results.SignUpResult
 import com.microsoft.identity.nativeauth.statemachine.states.AccountState
-import com.microsoft.identity.nativeauth.statemachine.states.AttributesInvalidStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.AttributesRequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.AwaitingMFAState
 import com.microsoft.identity.nativeauth.statemachine.states.Callback
 import com.microsoft.identity.nativeauth.statemachine.states.RegisterStrongAuthState
 import com.microsoft.identity.nativeauth.statemachine.states.ResetPasswordCodeRequiredState
-import com.microsoft.identity.nativeauth.statemachine.states.ResetPasswordMethodRequiredStateV2
+import com.microsoft.identity.nativeauth.statemachine.states.AuthMethodSelectionRequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.SignInCodeRequiredState
 import com.microsoft.identity.nativeauth.statemachine.states.SignInContinuationState
 import com.microsoft.identity.nativeauth.statemachine.states.SignInPasswordRequiredState
@@ -103,11 +106,9 @@ import com.microsoft.identity.nativeauth.statemachine.states.SignUpAttributesReq
 import com.microsoft.identity.nativeauth.statemachine.states.SignUpCodeRequiredState
 import com.microsoft.identity.nativeauth.statemachine.states.SignUpPasswordRequiredState
 import com.microsoft.identity.nativeauth.statemachine.states.CodeRequiredStateV2
-import com.microsoft.identity.nativeauth.statemachine.states.MFARequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.PasswordRequiredStateV2
 import com.microsoft.identity.nativeauth.statemachine.states.SignInAfterSignUpStateV2
 import com.microsoft.identity.nativeauth.utils.getCancellable
-import com.microsoft.identity.nativeauth.utils.launchOwningPasswordSnapshot
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -605,18 +606,14 @@ class NativeAuthPublicClientApplication(
         )
     }
 
-    override suspend fun signInV2(parameters: NativeAuthSignInParameters): NativeAuthResultV2 {
+    override suspend fun signInV2(parameters: NativeAuthSignInParametersV2): NativeAuthResultV2 {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.signInV2(parameters: NativeAuthSignInParameters)"
+            methodName = "${TAG}.signInV2(parameters: NativeAuthSignInParametersV2)"
         )
         return withContext(Dispatchers.IO) {
             var correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
-            // Copied so the caller keeps ownership of its own buffer, while this copy is cleared
-            // below on every exit path, including cancellation. A password is never stored in a
-            // Parcelable state or in the opaque continuation state.
-            val passwordCopy = parameters.password?.copyOf()
             try {
                 // Kept inside the try so an already-signed-in account is surfaced through the V2
                 // result contract rather than escaping as a thrown MsalClientException, matching
@@ -638,7 +635,6 @@ class NativeAuthPublicClientApplication(
                     nativeAuthConfig,
                     nativeAuthConfig.oAuth2TokenCache,
                     parameters.username,
-                    passwordCopy,
                     parameters.scopes,
                     parameters.claimsRequest
                 )
@@ -655,6 +651,15 @@ class NativeAuthPublicClientApplication(
                 ensureActive()
 
                 when (val result = rawCommandResult.checkAndWrapCommandResultType<NativeAuthV2SignInStartCommandResult>()) {
+                    is NativeAuthV2CommandResult.AuthMethodSelectionRequired ->
+                        NativeAuthResultV2.AuthMethodSelectionRequired(
+                            AuthMethodSelectionRequiredStateV2(
+                                result.continuationState,
+                                result.authMethods.toListOfV2AuthMethods(),
+                                nativeAuthConfig,
+                                NativeAuthFlowScenarioV2.SIGN_IN
+                            )
+                        )
                     is NativeAuthV2CommandResult.StrongAuthRegistrationRequired ->
                         result.toRegistrationResult(NativeAuthFlowScenarioV2.SIGN_IN, nativeAuthConfig)
                     is NativeAuthV2CommandResult.Complete -> {
@@ -700,29 +705,6 @@ class NativeAuthPublicClientApplication(
                             scenario = NativeAuthFlowScenarioV2.SIGN_IN
                         )
                     }
-                    is NativeAuthV2CommandResult.MFARequired -> {
-                        val authMethods = result.authMethods.toListOfV2AuthMethods()
-                        NativeAuthResultV2.MFARequired(
-                            nextState = MFARequiredStateV2(
-                                continuationState = result.continuationState,
-                                authMethods = authMethods,
-                                scenario = NativeAuthFlowScenarioV2.SIGN_IN,
-                                config = nativeAuthConfig
-                            ),
-                            scenario = NativeAuthFlowScenarioV2.SIGN_IN
-                        )
-                    }
-                    is NativeAuthV2CommandResult.InvalidCredentials -> {
-                        NativeAuthErrorV2(
-                            errorType = SignInErrorTypes.INVALID_CREDENTIALS,
-                            error = result.error,
-                            errorMessage = result.errorDescription,
-                            correlationId = result.correlationId,
-                            scenario = NativeAuthFlowScenarioV2.SIGN_IN,
-                            errorCodes = result.errorCodes,
-                            subError = result.subError
-                        )
-                    }
                     is NativeAuthV2CommandResult.UserNotFound -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.USER_NOT_FOUND,
@@ -730,7 +712,11 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_IN,
-                            errorCodes = result.errorCodes
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
+                            subError = result.subError,
+                            attributeValidationDetails = result.attributeValidationDetails
                         )
                     }
                     is INativeAuthCommandResult.InvalidUsername -> {
@@ -740,6 +726,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_IN,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes
                         )
                     }
@@ -755,6 +743,9 @@ class NativeAuthPublicClientApplication(
                     is INativeAuthCommandResult.Redirect -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.BROWSER_REQUIRED,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
@@ -767,6 +758,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_IN,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             exception = result.exception,
                             subError = result.subError,
@@ -799,28 +792,39 @@ class NativeAuthPublicClientApplication(
                     scenario = NativeAuthFlowScenarioV2.SIGN_IN,
                     exception = e
                 )
-            } finally {
-                StringUtil.overwriteWithNull(passwordCopy)
             }
         }
     }
 
-    override fun signInV2(parameters: NativeAuthSignInParameters, callback: NativeAuthV2Callback) {
+    override fun signInV2(parameters: NativeAuthSignInParametersV2, callback: NativeAuthV2Callback) {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.signInV2(parameters: NativeAuthSignInParameters, callback: NativeAuthV2Callback)"
+            methodName = "${TAG}.signInV2(parameters: NativeAuthSignInParametersV2, callback: NativeAuthV2Callback)"
         )
-        val parametersSnapshot = NativeAuthSignInParameters(parameters.username).also {
-            it.password = parameters.password?.copyOf()
-            it.scopes = parameters.scopes?.toList()
-            it.claimsRequest = parameters.claimsRequest?.let { claims ->
+        val parametersSnapshot = NativeAuthSignInParametersV2(parameters.username)
+        val snapshotError = try {
+            parametersSnapshot.scopes = parameters.scopes?.toList()
+            parametersSnapshot.claimsRequest = parameters.claimsRequest?.let { claims ->
                 ClaimsRequest.getClaimsRequestFromJsonString(ClaimsRequest.getJsonStringFromClaimsRequest(claims))
             }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
+            Logger.error(TAG, correlationId, "Exception thrown in signInV2", e)
+            NativeAuthErrorV2(
+                errorType = ErrorTypes.CLIENT_EXCEPTION,
+                errorMessage = "MSAL client exception occurred in signInV2.",
+                correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_IN,
+                exception = e
+            )
         }
-        pcaScope.launchOwningPasswordSnapshot(parametersSnapshot.password) {
+        pcaScope.launch {
             try {
-                callback.onResult(signInV2(parametersSnapshot))
+                callback.onResult(snapshotError ?: signInV2(parametersSnapshot))
             } catch (e: MsalException) {
                 Logger.error(TAG, "Exception thrown in signInV2", e)
                 callback.onError(e)
@@ -828,18 +832,14 @@ class NativeAuthPublicClientApplication(
         }
     }
 
-    override suspend fun signUpV2(parameters: NativeAuthSignUpParameters): NativeAuthResultV2 {
+    override suspend fun signUpV2(parameters: NativeAuthSignUpParametersV2): NativeAuthResultV2 {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.signUpV2(parameters: NativeAuthSignUpParameters)"
+            methodName = "${TAG}.signUpV2(parameters: NativeAuthSignUpParametersV2)"
         )
         return withContext(Dispatchers.IO) {
             var correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
-            // Copied so the caller keeps ownership of its own buffer, while this copy is cleared
-            // below on every exit path, including cancellation. A password is never stored in a
-            // Parcelable state or in the opaque continuation state.
-            val passwordCopy = parameters.password?.copyOf()
             try {
                 // Kept inside the try so an already-signed-in account is surfaced through the V2
                 // result contract as a NativeAuthErrorV2, rather than escaping as a thrown
@@ -859,7 +859,6 @@ class NativeAuthPublicClientApplication(
                     nativeAuthConfig,
                     nativeAuthConfig.oAuth2TokenCache,
                     parameters.username,
-                    passwordCopy,
                     parameters.attributes?.toMap(),
                     parameters.scopes?.toList(),
                     parameters.claimsRequest
@@ -877,6 +876,12 @@ class NativeAuthPublicClientApplication(
                 ensureActive()
 
                 when (val result = rawCommandResult.checkAndWrapCommandResultType<NativeAuthV2SignUpStartCommandResult>()) {
+                    is NativeAuthV2CommandResult.AuthMethodSelectionRequired ->
+                        result.toExistingAccountResult(nativeAuthConfig)
+                    is NativeAuthV2CommandResult.ExistingAccountCodeRequired ->
+                        result.toExistingAccountResult(nativeAuthConfig)
+                    is NativeAuthV2CommandResult.ExistingAccountPasswordRequired ->
+                        result.toExistingAccountResult(nativeAuthConfig)
                     is NativeAuthV2CommandResult.StrongAuthRegistrationRequired ->
                         result.toRegistrationResult(NativeAuthFlowScenarioV2.SIGN_UP, nativeAuthConfig)
                     is NativeAuthV2CommandResult.CodeRequired -> {
@@ -913,25 +918,16 @@ class NativeAuthPublicClientApplication(
                             requiredAttributes = result.requiredAttributes.toListOfRequiredUserAttributeV2()
                         )
                     }
-                    is NativeAuthV2CommandResult.AttributesInvalid -> {
-                        NativeAuthResultV2.AttributesInvalid(
-                            nextState = AttributesInvalidStateV2(
-                                continuationState = result.continuationState,
-                                scenario = NativeAuthFlowScenarioV2.SIGN_UP,
-                                config = nativeAuthConfig
-                            ),
-                            scenario = NativeAuthFlowScenarioV2.SIGN_UP,
-                            invalidAttributes = result.invalidAttributes,
-                            error = NativeAuthErrorV2.fromAttributeError(result, NativeAuthFlowScenarioV2.SIGN_UP)
-                        )
-                    }
+                    is NativeAuthV2CommandResult.AttributesInvalid ->
+                        NativeAuthErrorV2.fromAttributeError(result, NativeAuthFlowScenarioV2.SIGN_UP)
                     is NativeAuthV2CommandResult.UserAlreadyExists -> {
                         NativeAuthErrorV2(
-                            errorType = SignUpErrorTypes.USER_ALREADY_EXISTS,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             subError = result.subError,
                             attributeValidationDetails = result.attributeValidationDetails
@@ -953,6 +949,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes
                         )
                     }
@@ -968,6 +966,9 @@ class NativeAuthPublicClientApplication(
                     is INativeAuthCommandResult.Redirect -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.BROWSER_REQUIRED,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
@@ -980,6 +981,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             exception = result.exception,
                             subError = result.subError,
@@ -1012,31 +1015,42 @@ class NativeAuthPublicClientApplication(
                     scenario = NativeAuthFlowScenarioV2.SIGN_UP,
                     exception = e
                 )
-            } finally {
-                StringUtil.overwriteWithNull(passwordCopy)
             }
         }
     }
 
-    override fun signUpV2(parameters: NativeAuthSignUpParameters, callback: NativeAuthV2Callback) {
+    override fun signUpV2(parameters: NativeAuthSignUpParametersV2, callback: NativeAuthV2Callback) {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.signUpV2(parameters: NativeAuthSignUpParameters, callback: NativeAuthV2Callback)"
+            methodName = "${TAG}.signUpV2(parameters: NativeAuthSignUpParametersV2, callback: NativeAuthV2Callback)"
         )
-        val parametersSnapshot = NativeAuthSignUpParameters(parameters.username).also {
-            it.password = parameters.password?.copyOf()
-            it.scopes = parameters.scopes?.toList()
-            it.claimsRequest = parameters.claimsRequest?.let { claims ->
+        val parametersSnapshot = NativeAuthSignUpParametersV2(parameters.username)
+        val snapshotError = try {
+            parametersSnapshot.scopes = parameters.scopes?.toList()
+            parametersSnapshot.claimsRequest = parameters.claimsRequest?.let { claims ->
                 ClaimsRequest.getClaimsRequestFromJsonString(ClaimsRequest.getJsonStringFromClaimsRequest(claims))
             }
-            it.attributes = parameters.attributes?.let { attributes ->
+            parametersSnapshot.attributes = parameters.attributes?.let { attributes ->
                 UserAttributes(attributes.toMap())
             }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
+            Logger.error(TAG, correlationId, "Exception thrown in signUpV2", e)
+            NativeAuthErrorV2(
+                errorType = ErrorTypes.CLIENT_EXCEPTION,
+                errorMessage = "MSAL client exception occurred in signUpV2.",
+                correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+                exception = e
+            )
         }
-        pcaScope.launchOwningPasswordSnapshot(parametersSnapshot.password) {
+        pcaScope.launch {
             try {
-                callback.onResult(signUpV2(parametersSnapshot))
+                callback.onResult(snapshotError ?: signUpV2(parametersSnapshot))
             } catch (e: MsalException) {
                 Logger.error(TAG, "Exception thrown in signUpV2", e)
                 callback.onError(e)
@@ -1044,11 +1058,11 @@ class NativeAuthPublicClientApplication(
         }
     }
 
-    override suspend fun resetPasswordV2(parameters: NativeAuthResetPasswordParameters): NativeAuthResultV2 {
+    override suspend fun resetPasswordV2(parameters: NativeAuthResetPasswordParametersV2): NativeAuthResultV2 {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.resetPasswordV2(parameters: NativeAuthResetPasswordParameters)"
+            methodName = "${TAG}.resetPasswordV2(parameters: NativeAuthResetPasswordParametersV2)"
         )
         return withContext(Dispatchers.IO) {
             var correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
@@ -1102,9 +1116,9 @@ class NativeAuthPublicClientApplication(
                             channel = result.challengeChannel
                         )
                     }
-                    is NativeAuthV2CommandResult.ResetPasswordMethodRequired -> {
-                        NativeAuthResultV2.ResetPasswordMethodRequired(
-                            nextState = ResetPasswordMethodRequiredStateV2(
+                    is NativeAuthV2CommandResult.AuthMethodSelectionRequired -> {
+                        NativeAuthResultV2.AuthMethodSelectionRequired(
+                            nextState = AuthMethodSelectionRequiredStateV2(
                                 continuationState = result.continuationState,
                                 authMethods = result.authMethods.toListOfV2AuthMethods(),
                                 config = nativeAuthConfig
@@ -1140,7 +1154,11 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.RESET_PASSWORD,
-                            errorCodes = result.errorCodes
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
+                            subError = result.subError,
+                            attributeValidationDetails = result.attributeValidationDetails
                         )
                     }
                     is INativeAuthCommandResult.InvalidUsername -> {
@@ -1150,6 +1168,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.RESET_PASSWORD,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes
                         )
                     }
@@ -1165,6 +1185,9 @@ class NativeAuthPublicClientApplication(
                     is INativeAuthCommandResult.Redirect -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.BROWSER_REQUIRED,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
@@ -1177,6 +1200,8 @@ class NativeAuthPublicClientApplication(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = NativeAuthFlowScenarioV2.RESET_PASSWORD,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             exception = result.exception,
                             subError = result.subError,
@@ -1213,21 +1238,35 @@ class NativeAuthPublicClientApplication(
         }
     }
 
-    override fun resetPasswordV2(parameters: NativeAuthResetPasswordParameters, callback: NativeAuthV2Callback) {
+    override fun resetPasswordV2(parameters: NativeAuthResetPasswordParametersV2, callback: NativeAuthV2Callback) {
         LogSession.logMethodCall(
             tag = TAG,
             correlationId = null,
-            methodName = "${TAG}.resetPasswordV2(parameters: NativeAuthResetPasswordParameters, callback: NativeAuthV2Callback)"
+            methodName = "${TAG}.resetPasswordV2(parameters: NativeAuthResetPasswordParametersV2, callback: NativeAuthV2Callback)"
         )
-        val parametersSnapshot = NativeAuthResetPasswordParameters(parameters.username).also {
-            it.scopes = parameters.scopes?.toList()
-            it.claimsRequest = parameters.claimsRequest?.let { claims ->
+        val parametersSnapshot = NativeAuthResetPasswordParametersV2(parameters.username)
+        val snapshotError = try {
+            parametersSnapshot.scopes = parameters.scopes?.toList()
+            parametersSnapshot.claimsRequest = parameters.claimsRequest?.let { claims ->
                 ClaimsRequest.getClaimsRequestFromJsonString(ClaimsRequest.getJsonStringFromClaimsRequest(claims))
             }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val correlationId = DiagnosticContext.INSTANCE.threadCorrelationId ?: "UNSET"
+            Logger.error(TAG, correlationId, "Exception thrown in resetPasswordV2", e)
+            NativeAuthErrorV2(
+                errorType = ErrorTypes.CLIENT_EXCEPTION,
+                errorMessage = "MSAL client exception occurred in resetPasswordV2.",
+                correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.RESET_PASSWORD,
+                exception = e
+            )
         }
         pcaScope.launch {
             try {
-                callback.onResult(resetPasswordV2(parametersSnapshot))
+                callback.onResult(snapshotError ?: resetPasswordV2(parametersSnapshot))
             } catch (e: MsalException) {
                 Logger.error(TAG, "Exception thrown in resetPasswordV2", e)
                 callback.onError(e)

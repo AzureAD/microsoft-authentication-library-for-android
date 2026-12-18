@@ -41,16 +41,18 @@ internal class MfaEnrollmentHandoff internal constructor(
     private val scope: CoroutineScope,
     private val pendingLifetimeMillis: Long,
     private val elapsedRealtime: () -> Long,
+    private val selection: () -> Enrollment?,
     private val enroll: suspend (MfaRegistrationParameters) -> Unit
 ) : AutoCloseable {
     /** Creates an app-owned coordinator reusing the manager's real registration and endpoint policy. */
-    @JvmOverloads
     constructor(
         manager: MfaSdkManager,
         scope: CoroutineScope,
-        pendingLifetimeMillis: Long = 120_000
-    ) : this(scope, pendingLifetimeMillis, { SystemClock.elapsedRealtime() },
+        selection: () -> Enrollment?
+    ) : this(scope, 120_000, { SystemClock.elapsedRealtime() }, selection,
         { manager.registerAuthMethod(it); Unit })
+
+    val username: String? get() = selection()?.account?.username
 
     private val lock = Any()
     private val mutableState = MutableStateFlow(MfaHandoffState())
@@ -109,9 +111,11 @@ internal class MfaEnrollmentHandoff internal constructor(
         if (digest in digests) return receipt(MfaHandoffDisposition.DUPLICATE)
         if (mutableState.value.phase in ACTIVE) return receipt(MfaHandoffDisposition.BUSY)
         if (digests.size >= MAX_REQUESTS) return receipt(MfaHandoffDisposition.LIMIT_REACHED)
+        val binding = selection() ?: return MfaHandoffReceipt(MfaHandoffDisposition.REJECTED,
+            errorCode = HandoffError.INVALID_CONFIGURATION)
         val id = UUID.randomUUID().toString()
         digests.add(digest)
-        pending = Pending(MfaRegistrationParameters.QrCode(link), elapsedRealtime() + pendingLifetimeMillis)
+        pending = Pending(binding.qr(link), elapsedRealtime() + pendingLifetimeMillis)
         mutableState.value = MfaHandoffState(MfaHandoffPhase.AWAITING_CONFIRMATION, id, source)
         expiry = scope.launch {
             delay(pendingLifetimeMillis)
@@ -128,6 +132,10 @@ internal class MfaEnrollmentHandoff internal constructor(
         expire()
         if (closed || !scope.isActive || !awaiting(requestId)) return false
         val input = pending?.input ?: return false
+        if (input.expectedAccount != selection()?.account) {
+            cancel(requestId)
+            return false
+        }
         discardPending()
         mutableState.value = mutableState.value.copy(phase = MfaHandoffPhase.SUBMITTING)
         val operation = scope.launch {

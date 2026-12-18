@@ -167,18 +167,11 @@ class CodeRequiredStateV2 internal constructor(
             is NativeAuthV2CommandResult.StrongAuthRegistrationRequired ->
                 result.toRegistrationResult(scenario, config)
             is NativeAuthV2CommandResult.Complete -> mapCompleteResult(result)
-            is NativeAuthV2CommandResult.MFARequired -> {
-                val authMethods = result.authMethods.toListOfV2AuthMethods()
-                NativeAuthResultV2.MFARequired(
-                    nextState = MFARequiredStateV2(
-                        continuationState = result.continuationState,
-                        authMethods = authMethods,
-                        scenario = scenario,
-                        config = config
-                    ),
-                    scenario = scenario
+            is NativeAuthV2CommandResult.AuthMethodSelectionRequired -> NativeAuthResultV2.AuthMethodSelectionRequired(
+                AuthMethodSelectionRequiredStateV2(
+                    result.continuationState, result.authMethods.toListOfV2AuthMethods(), config, scenario
                 )
-            }
+            )
             is NativeAuthV2CommandResult.IncorrectCode,
             is INativeAuthCommandResult.Redirect,
             is INativeAuthCommandResult.APIError -> mapSubmitCodeError(result)
@@ -202,6 +195,14 @@ class CodeRequiredStateV2 internal constructor(
             val result =
                 rawCommandResult.checkAndWrapCommandResultType<NativeAuthV2SignUpSubmitCodeCommandResult>()
         ) {
+            is NativeAuthV2CommandResult.AuthMethodSelectionRequired ->
+                result.toExistingAccountResult(config)
+            is NativeAuthV2CommandResult.ExistingAccountCodeRequired ->
+                result.toExistingAccountResult(config)
+            is NativeAuthV2CommandResult.ExistingAccountPasswordRequired ->
+                result.toExistingAccountResult(config)
+            is NativeAuthV2CommandResult.AttributesInvalid -> mapStrongAuthResult(result)
+            is NativeAuthV2CommandResult.UserAlreadyExists -> mapStrongAuthResult(result)
             is NativeAuthV2CommandResult.StrongAuthRegistrationRequired ->
                 result.toRegistrationResult(scenario, config)
             is NativeAuthV2CommandResult.AttributesRequired -> {
@@ -299,8 +300,11 @@ class CodeRequiredStateV2 internal constructor(
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
                     scenario = scenario,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
                     errorCodes = result.errorCodes,
-                    subError = result.subError
+                    subError = result.subError,
+                    attributeValidationDetails = result.attributeValidationDetails
                 )
             }
             is NativeAuthV2CommandResult.NotImplemented -> {
@@ -315,6 +319,9 @@ class CodeRequiredStateV2 internal constructor(
             is INativeAuthCommandResult.Redirect -> {
                 NativeAuthErrorV2(
                     errorType = ErrorTypes.BROWSER_REQUIRED,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
+                    errorCodes = result.errorCodes,
                     error = result.error,
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
@@ -327,6 +334,8 @@ class CodeRequiredStateV2 internal constructor(
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
                     scenario = scenario,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
                     errorCodes = result.errorCodes,
                     exception = result.exception,
                     subError = result.subError,
@@ -417,6 +426,9 @@ class CodeRequiredStateV2 internal constructor(
                     is INativeAuthCommandResult.Redirect -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.BROWSER_REQUIRED,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
@@ -429,6 +441,8 @@ class CodeRequiredStateV2 internal constructor(
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = scenario,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             exception = result.exception,
                             subError = result.subError,

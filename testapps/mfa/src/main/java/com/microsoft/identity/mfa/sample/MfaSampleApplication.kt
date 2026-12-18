@@ -22,6 +22,7 @@ class MfaSampleApplication : Application() {
     private val callbackScope = CoroutineScope(applicationJob + Dispatchers.Main.immediate)
     internal val operationScope = CoroutineScope(applicationJob + Dispatchers.Main.immediate)
     internal val operationBusy = MutableStateFlow(false)
+    internal val selection = MutableStateFlow<Enrollment?>(null)
     internal lateinit var handoff: LiveSetupHandoff
         private set
     internal lateinit var portalHandoff: MfaEnrollmentHandoff
@@ -43,7 +44,7 @@ class MfaSampleApplication : Application() {
         super.onCreate()
         handoff = LiveSetupHandoff(operationScope, packageName)
         environment = EnvironmentFactory.create(this)
-        portalHandoff = MfaEnrollmentHandoff(environment.manager, operationScope)
+        portalHandoff = MfaEnrollmentHandoff(environment.manager, operationScope) { selection.value }
         portalIntentAdapter = MfaHandoffIntentAdapter(portalHandoff, "mfa-poc-live://activate")
         environment.prepareNotifications()
         retrySetup()
@@ -110,6 +111,12 @@ class MfaSampleApplication : Application() {
         mutableSessions.value = mutableSessions.value.filterNot { it.guid == session.guid }
     }
 
+    internal fun removeMethod(id: String) {
+        mutableAccounts.value = mutableAccounts.value?.filterNot { it.registrationId == id }
+        sessions.value.filter { it.registrationId == id }.forEach(::removeSession)
+        report("MFA method deleted")
+    }
+
     internal fun report(value: String) {
         mutableNotice.value = value
     }
@@ -117,7 +124,13 @@ class MfaSampleApplication : Application() {
     internal fun reportFailure(error: Exception) {
         if (error is CancellationException) throw error
         // Never expose exception messages, payloads, service text, tokens or activation material.
-        report(if (error is MfaSdkException) error.category().name else "SAMPLE_OPERATION_FAILED")
+        report(when {
+            error !is MfaSdkException -> "SAMPLE_OPERATION_FAILED"
+            error.isUserSignedInWithMismatchedAccount() ->
+                "Account mismatch — sign in as the setup account and use fresh pairing data."
+            error.isReenrollmentRequired() -> "Re-enrollment required — use fresh pairing data for marked methods."
+            else -> error.category().name
+        })
     }
 
     private fun callback(block: suspend () -> Unit) {

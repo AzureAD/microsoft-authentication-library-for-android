@@ -28,6 +28,7 @@ import com.microsoft.identity.nativeauth.statemachine.NativeAuthFlowScenarioV2
 import com.microsoft.identity.nativeauth.statemachine.errors.ErrorTypes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,15 +45,44 @@ class NativeAuthV2ErrorsTest {
     private val errorMessage = "error message"
 
     @Test
-    fun unifiedError_credentialsAreNotPasswordPolicyViolations() {
+    fun unifiedError_localErrorsHaveNoServiceDiagnostics() {
+        val error = NativeAuthErrorV2(
+            errorMessage = errorMessage, correlationId = correlationId,
+            scenario = NativeAuthFlowScenarioV2.SIGN_IN
+        )
+        assertNull(error.traceId)
+        assertNull(error.timestamp)
+    }
+
+    @Test
+    fun unifiedError_credentialResponseNeedsPasswordSubmissionContext() {
         val error = NativeAuthErrorV2(
             error = "invalidGrant", subError = "invalidUserNameOrPassword",
             errorMessage = errorMessage, correlationId = correlationId,
             scenario = NativeAuthFlowScenarioV2.SIGN_IN
         )
-        assertTrue(error.isInvalidCredentials())
         assertFalse(error.isInvalidPassword())
-        assertFalse(error.isGeneralError())
+        assertTrue(error.isGeneralError())
+    }
+
+    @Test
+    fun unifiedError_passwordDetailsCannotReplacePasswordSubmissionContext() {
+        val error = NativeAuthErrorV2(
+            error = "invalidGrant",
+            subError = "invalidUserNameOrPassword",
+            errorMessage = errorMessage,
+            correlationId = correlationId,
+            scenario = NativeAuthFlowScenarioV2.SIGN_IN,
+            attributeValidationDetails = listOf(
+                mapOf(
+                    "code" to "passwordPolicyViolation",
+                    "attributeIds" to listOf("password")
+                )
+            )
+        )
+
+        assertFalse(error.isInvalidPassword())
+        assertTrue(error.isGeneralError())
     }
 
     @Test
@@ -60,25 +90,129 @@ class NativeAuthV2ErrorsTest {
         fun error(details: Any?) = NativeAuthErrorV2(
             errorMessage = errorMessage, correlationId = correlationId,
             scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+            error = "invalidRequest", subError = "attributeValidationError",
             attributeValidationDetails = details
         )
         assertTrue(error(listOf(mapOf("code" to "attributeRequired"))).isMissingRequiredAttributes())
-        assertTrue(error(listOf(mapOf("code" to "passwordPolicyViolation",
-            "attributeIds" to listOf(42, "PASSWORD")))).isInvalidPassword())
+        assertTrue(error(listOf(mapOf("attributeIds" to listOf(42, "password")))).isInvalidPassword())
         listOf(null, "bad", listOf(null, 42, mapOf("code" to 42)),
             listOf(mapOf("code" to "passwordPolicyViolation", "attributeIds" to "password")),
+            listOf(mapOf("attributeIds" to listOf("PASSWORD"))),
             listOf(mapOf("code" to "passwordPolicyViolation", "attributeIds" to listOf("other"))))
             .forEach { assertFalse(error(it).isInvalidPassword()) }
-        assertTrue(error("bad").isGeneralError())
+        assertTrue(error("bad").isInvalidAttributes())
+    }
+
+    @Test
+    fun unifiedError_passwordValidationUsesStructuredFieldsNotDetailCodesOrMessages() {
+        val details = listOf(mapOf("code" to "unrelated", "attributeIds" to listOf("password", "city")))
+        for (scenario in listOf(NativeAuthFlowScenarioV2.SIGN_UP, NativeAuthFlowScenarioV2.RESET_PASSWORD)) {
+            for (subError in listOf("passwordTooWeak", "passwordTooShort", "passwordTooLong",
+                "passwordIsInvalid", "passwordRecentlyUsed", "passwordBanned", "attributeValidationError")) {
+                val error = NativeAuthErrorV2(
+                    error = "invalidRequest", subError = subError, attributeValidationDetails = details,
+                    errorMessage = "Unrelated description", correlationId = correlationId, scenario = scenario
+                )
+                assertTrue(error.isInvalidPassword())
+            }
+        }
+        for ((code, subError) in listOf(
+            "invalidGrant" to "attributeValidationError",
+            "invalidRequest" to "unrelated",
+            "invalidRequest" to null
+        )) {
+            assertFalse(NativeAuthErrorV2(
+                error = code, subError = subError, attributeValidationDetails = details,
+                errorMessage = "passwordPolicyViolation", correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_UP
+            ).isInvalidPassword())
+        }
+    }
+
+    @Test
+    fun unifiedError_usernameClassificationIsLocalOnly() {
+        val serviceError = NativeAuthErrorV2(
+            error = "invalidRequest", errorMessage = "AADSTS90100: invalid username",
+            correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.SIGN_IN
+        )
+        assertFalse(serviceError.isInvalidUsername())
+        assertTrue(serviceError.isGeneralError())
+        assertTrue(NativeAuthErrorV2(
+            errorType = ErrorTypes.INVALID_USERNAME, errorMessage = "Empty or blank username",
+            correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.SIGN_IN
+        ).isInvalidUsername())
+    }
+
+    @Test
+    fun unifiedError_expiredSessionRemainsGeneralAcrossScenarios() {
+        for (scenario in NativeAuthFlowScenarioV2.values()) {
+            val error = NativeAuthErrorV2(
+                error = "invalidRequest", subError = "sessionExpiredOrInvalid",
+                errorMessage = "AADSTS400004: The session has expired or is invalid. Please try again.",
+                correlationId = correlationId, scenario = scenario
+            )
+            assertTrue(error.isGeneralError())
+        }
+    }
+
+    @Test
+    fun unifiedError_userNotFoundRequiresStructuredCodes() {
+        for ((code, subError, expected) in listOf(
+            Triple("invalidRequest", "userNotFound", true),
+            Triple("invalidGrant", "userNotFound", false),
+            Triple("invalidRequest", null, false),
+            Triple("invalidRequest", "unrelated", false)
+        )) {
+            val error = NativeAuthErrorV2(
+                error = code, subError = subError, errorMessage = "AADSTS50034: user not found",
+                correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.SIGN_IN
+            )
+            assertEquals(expected, error.isUserNotFound())
+        }
+    }
+
+    @Test
+    fun unifiedError_browserFallbackRequiresExactOAuthPair() {
+        for ((code, subError, expected) in listOf(
+            Triple("invalid_grant", "web_redirect_required", true),
+            Triple("invalid_grant", null, false),
+            Triple("invalidGrant", "web_redirect_required", false),
+            Triple("invalid_request", "web_redirect_required", false),
+            Triple("redirect_to_web", "web_redirect_required", false),
+            Triple("webFallbackRequired", null, false)
+        )) {
+            val error = NativeAuthErrorV2(
+                error = code, subError = subError, errorMessage = "web_redirect_required",
+                errorCodes = listOf(50196), correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_IN,
+                traceId = "trace", timestamp = "time"
+            )
+            assertEquals(expected, error.isBrowserRequired())
+            assertEquals(!expected, error.isGeneralError())
+            assertEquals(code, error.error)
+            assertEquals(subError, error.subError)
+            assertEquals("trace", error.traceId)
+            assertEquals("time", error.timestamp)
+        }
+    }
+
+    @Test
+    fun unifiedError_challengeAndOrdinaryCodeClassificationsAreDistinct() {
+        for (type in listOf(ErrorTypes.INVALID_CODE, ErrorTypes.INVALID_CHALLENGE)) {
+            val error = NativeAuthErrorV2(
+                errorType = type, error = "invalidGrant", subError = "invalidOneTimeCode",
+                errorMessage = errorMessage, correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_IN
+            )
+            assertEquals(type == ErrorTypes.INVALID_CODE, error.isInvalidCode())
+            assertEquals(type == ErrorTypes.INVALID_CHALLENGE, error.isInvalidChallenge())
+        }
     }
 
     @Test
     fun testSignInErrorV2UtilityMethods() {
         assertTrue(
             NativeAuthErrorV2(errorType = "user_not_found", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isUserNotFound()
-        )
-        assertTrue(
-            NativeAuthErrorV2(errorType = "invalid_credentials", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidCredentials()
         )
         assertTrue(
             NativeAuthErrorV2(errorType = "invalid_username", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidUsername()
@@ -91,7 +225,6 @@ class NativeAuthV2ErrorsTest {
             subError = "sub"
         )
         assertFalse(error.isUserNotFound())
-        assertFalse(error.isInvalidCredentials())
         assertFalse(error.isInvalidUsername())
         assertEquals(NativeAuthFlowScenarioV2.UNKNOWN, error.scenario)
         assertEquals("sub", error.subError)
@@ -110,9 +243,6 @@ class NativeAuthV2ErrorsTest {
     @Test
     fun testSignUpErrorV2UtilityMethods() {
         assertTrue(
-            NativeAuthErrorV2(errorType = "user_already_exists", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isUserAlreadyExists()
-        )
-        assertTrue(
             NativeAuthErrorV2(errorType = "invalid_username", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidUsername()
         )
         assertTrue(
@@ -125,7 +255,6 @@ class NativeAuthV2ErrorsTest {
             NativeAuthErrorV2(errorType = "auth_not_supported", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isAuthNotSupported()
         )
         val error = NativeAuthErrorV2(errorType = "other", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN)
-        assertFalse(error.isUserAlreadyExists())
         assertFalse(error.isInvalidUsername())
         assertFalse(error.isInvalidAttributes())
         assertFalse(error.isInvalidPassword())
@@ -141,6 +270,33 @@ class NativeAuthV2ErrorsTest {
         assertFalse(
             NativeAuthErrorV2(errorType = "other", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidAttributes()
         )
+    }
+
+    @Test
+    fun testInvalidAttributesClassifierPreservesServiceValidation() {
+        val errors = listOf(
+            NativeAuthErrorV2(
+                errorType = "invalid_attributes", errorMessage = errorMessage,
+                correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.SIGN_UP),
+            NativeAuthErrorV2(
+                subError = "attributeValidationError", errorMessage = errorMessage,
+                correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.SIGN_UP),
+            NativeAuthErrorV2(
+                attributeValidationDetails = listOf(mapOf("code" to "attributeRequired")),
+                errorMessage = errorMessage, correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.SIGN_UP)
+        )
+        errors.forEach {
+            assertTrue(it.isInvalidAttributes())
+            assertFalse(it.isGeneralError())
+        }
+        val unrelated = NativeAuthErrorV2(
+            errorMessage = errorMessage, correlationId = correlationId,
+            scenario = NativeAuthFlowScenarioV2.SIGN_UP,
+            attributeValidationDetails = listOf("malformed", mapOf("code" to "unknown"))
+        )
+        assertFalse(unrelated.isInvalidAttributes())
+        assertTrue(unrelated.isGeneralError())
     }
 
     @Test
@@ -173,16 +329,12 @@ class NativeAuthV2ErrorsTest {
 
     @Test
     fun testNativeAuthV2ErrorsDoNotExposeRetryState() {
-        listOf(
-            NativeAuthErrorV2::class.java,
-            NativeAuthErrorV2::class.java,
-            NativeAuthErrorV2::class.java
-        ).forEach { errorClass ->
-            assertFalse(
-                "${errorClass.simpleName} must not expose retry state",
-                errorClass.methods.any { it.name == "getNextState" }
-            )
-        }
+        assertFalse(
+            "NativeAuthErrorV2 must not expose a continuation or retry state",
+            NativeAuthErrorV2::class.java.methods.any {
+                it.name in setOf("getNextState", "getRetryState", "getContinuationState")
+            }
+        )
     }
 
     @Test
@@ -196,19 +348,30 @@ class NativeAuthV2ErrorsTest {
     }
 
     @Test
-    fun testMFARequestChallengeErrorV2UtilityMethods() {
-        assertTrue(
-            NativeAuthErrorV2(errorType = "auth_method_blocked", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isAuthMethodBlocked()
-        )
-        val error = NativeAuthErrorV2(errorType = "other", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN, subError = "sub")
-        assertFalse(error.isAuthMethodBlocked())
-        assertEquals("sub", error.subError)
+    fun removedV2ClassifiersRemainGeneralErrorsWithoutChangingV1() {
+        val removedMethods = setOf("isUserAlreadyExists", "isAuthMethodBlocked",
+            "isVerificationContactBlocked", "isUserDoesNotHavePassword", "isInvalidCredentials")
+        assertFalse(NativeAuthErrorV2::class.java.methods.any { it.name in removedMethods })
+        assertTrue(com.microsoft.identity.nativeauth.statemachine.errors.SignUpError::class.java
+            .methods.any { it.name == "isUserAlreadyExists" })
+        assertTrue(com.microsoft.identity.nativeauth.statemachine.errors.SignInError(
+            errorType = "invalid_credentials", errorMessage = errorMessage, correlationId = correlationId
+        ).isInvalidCredentials())
+        assertFalse(com.microsoft.identity.common.java.nativeauth.controllers.results.NativeAuthV2CommandResult::class.java
+            .declaredClasses.any { it.simpleName == "InvalidCredentials" })
+        for (type in listOf("user_already_exists", "auth_method_blocked", "verification_contact_blocked",
+            "invalid_credentials")) {
+            assertTrue(NativeAuthErrorV2(
+                errorType = type, errorMessage = errorMessage, correlationId = correlationId,
+                scenario = NativeAuthFlowScenarioV2.UNKNOWN
+            ).isGeneralError())
+        }
     }
 
     @Test
     fun testMFASubmitChallengeErrorV2UtilityMethods() {
         assertTrue(
-            NativeAuthErrorV2(errorType = ErrorTypes.INVALID_CODE, errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidChallenge()
+            NativeAuthErrorV2(errorType = ErrorTypes.INVALID_CHALLENGE, errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidChallenge()
         )
         val error = NativeAuthErrorV2(errorType = "other", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN, subError = "sub")
         assertFalse(error.isInvalidChallenge())
@@ -220,12 +383,8 @@ class NativeAuthV2ErrorsTest {
         assertTrue(
             NativeAuthErrorV2(errorType = "invalid_input", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isInvalidInput()
         )
-        assertTrue(
-            NativeAuthErrorV2(errorType = "verification_contact_blocked", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN).isVerificationContactBlocked()
-        )
         val error = NativeAuthErrorV2(errorType = "other", errorMessage = errorMessage, correlationId = correlationId, scenario = NativeAuthFlowScenarioV2.UNKNOWN)
         assertFalse(error.isInvalidInput())
-        assertFalse(error.isVerificationContactBlocked())
     }
 
     @Test

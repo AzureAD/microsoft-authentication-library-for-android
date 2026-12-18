@@ -13,6 +13,7 @@ import android.os.Build
 import com.google.firebase.FirebaseApp
 import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
 import com.microsoft.identity.nativeauth.mfa.MfaSdkManager
+import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -28,6 +29,7 @@ private class LiveEnvironment(private val context: Context) : SampleMfaEnvironme
     override val manager = MfaSdkManager.getInstance(context)
     override val modeLabel = "LIVE — experimental MSAL MFA; authorized test setup only"
     override val setup = MutableStateFlow(SampleSetup.STARTING)
+    override val staleMethods = MutableStateFlow(emptySet<String>())
     private val initialization = Mutex()
     private val progress = context.getSharedPreferences("push_setup", Context.MODE_PRIVATE)
     private var lastToken: String? = null
@@ -69,8 +71,16 @@ private class LiveEnvironment(private val context: Context) : SampleMfaEnvironme
             manager.updatePushRegistration(token)
             check(progress.edit().remove("updating").commit())
             lastToken = token
+            staleMethods.value = emptySet()
             setup.value = if (changed) SampleSetup.CHANGED_TOKEN_UPDATE_COMPLETE else SampleSetup.UPDATE_COMPLETE
         } catch (error: Exception) {
+            if (error is MfaSdkException && error.isReenrollmentRequired() &&
+                progress.edit().remove("updating").commit()) {
+                lastToken = token
+                staleMethods.value = error.registrationIdsRequiringReenrollment.toSet()
+                setup.value = SampleSetup.REENROLLMENT_REQUIRED
+                throw error
+            }
             setup.value = SampleSetup.UPDATE_UNCERTAIN
             throw error
         }

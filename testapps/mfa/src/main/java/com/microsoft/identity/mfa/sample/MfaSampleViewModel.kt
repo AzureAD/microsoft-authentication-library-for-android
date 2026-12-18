@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.microsoft.identity.nativeauth.mfa.MfaAction
 import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationResult
 import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,7 +53,53 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun pushRegistrationReady(): Boolean = !busy.value && environment.setup.value.ready
+    internal val selection: StateFlow<Enrollment?> = app.selection
+
+    internal fun canChooseAccount() = !busy.value && handoff.requests.canPrepare() &&
+        portalHandoff.state.value.phase !in setOf(MfaHandoffPhase.AWAITING_CONFIRMATION, MfaHandoffPhase.SUBMITTING)
+
+    internal fun signIn(browser: BrowserSignIn) {
+        if (!canChooseAccount()) return
+        app.selection.value = null
+        operation {
+            app.report("Choose the work or school account to enroll.")
+            try {
+                app.selection.value = browser.enrollment()
+                app.report("Signed in — use fresh pairing data for this account.")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: AuthCancelled) {
+                app.report("Sign-in cancelled — sign in before enrolling.")
+            } catch (_: Exception) {
+                app.report("Sign-in failed — check tenant, browser and app registration.")
+            }
+        }
+    }
+
+    internal fun delete(method: MfaRegistrationResult?, browser: BrowserSignIn) {
+        if (method == null || accounts.value?.contains(method) != true || !canChooseAccount()) return
+        operation {
+            app.report("Authorize deletion as the account shown on the method.")
+            try {
+                deleteConfirmed(method.registrationId, accounts.value.orEmpty().map { it.registrationId },
+                    { environment.manager.deleteAuthMethod(it, browser.provider) }, app::removeMethod)
+            } catch (error: CancellationException) {
+                app.report(deleteFailure(null))
+                throw error
+            } catch (_: AuthCancelled) {
+                app.report("Delete cancelled — method retained.")
+            } catch (_: WrongAccount) {
+                app.report(deleteFailure("ACCOUNT_MISMATCH"))
+            } catch (_: AuthFailed) {
+                app.report("Delete failed — check browser sign-in, consent and verification.")
+            } catch (error: Exception) {
+                app.report(deleteFailure((error as? MfaSdkException)?.errorMessage))
+            }
+        }
+    }
+
+    private fun pushRegistrationReady(): Boolean =
+        !busy.value && environment.setup.value.ready && selection.value != null
 
     internal fun registrationReady(): Boolean = pushRegistrationReady() &&
         portalHandoff.state.value.phase !in setOf(
@@ -70,7 +117,9 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     internal fun portalReceipt(receipt: MfaHandoffReceipt) {
-        if (receipt.disposition != MfaHandoffDisposition.IGNORED) {
+        if (receipt.errorCode == HandoffError.INVALID_CONFIGURATION) {
+            app.report("Sign in with MSAL first, then obtain a fresh setup link.")
+        } else if (receipt.disposition != MfaHandoffDisposition.IGNORED) {
             app.report("PORTAL_HANDOFF_${receipt.disposition.name}")
         }
     }
@@ -89,6 +138,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
 
     private suspend fun enroll(input: MfaRegistrationParameters, requestId: String? = null) {
         try {
+            check(input.expectedAccount == selection.value?.account)
             app.report("REGISTERING")
             environment.manager.registerAuthMethod(input)
             // Only this invocation's return confirms this request, never a restored SDK status.

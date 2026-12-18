@@ -24,6 +24,7 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.gson.Gson
+import com.microsoft.identity.common.crypto.AndroidAuthSdkStorageEncryptionManager
 import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
@@ -37,6 +38,29 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class EncryptedMfaStoreTest {
+    @Test
+    fun readsLegacyStateAndRequiresReplayGuardsInTheNewFormat() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val file = File(context.noBackupFilesDir, "mfa-test-${UUID.randomUUID()}")
+        val store = EncryptedMfaStore(context, file.name)
+        val crypto = AndroidAuthSdkStorageEncryptionManager(context, true)
+        val state = MfaStoredState(token = "test-token")
+        val json = Gson().toJsonTree(state).asJsonObject.apply { remove("deletedUpdateRoutes") }
+        try {
+            file.writeBytes(crypto.encrypt(json.toString().toByteArray()))
+            assertEquals(state, store.load())
+            val guarded = state.copy(version = 2, deletedUpdateRoutes = setOf("12".repeat(32)))
+            store.saveConfirmedDeletion(guarded)
+            assertEquals(guarded, EncryptedMfaStore(context, file.name).load())
+            json.addProperty("version", 2)
+            file.writeBytes(crypto.encrypt(json.toString().toByteArray()))
+            val failure = runCatching { store.load() }.exceptionOrNull()
+            assertEquals(MfaErrorCode.STORAGE_FAILURE, (failure as? MfaProtocolException)?.code)
+        } finally {
+            file.delete()
+        }
+    }
+
     @Test
     fun acceptsEncryptedStateButRejectsTheSameStateInPlaintext() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()

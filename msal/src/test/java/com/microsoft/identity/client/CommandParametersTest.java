@@ -44,7 +44,7 @@ import com.microsoft.identity.common.java.constants.FidoConstants;
 import com.microsoft.identity.common.java.logging.DiagnosticContext;
 import com.microsoft.identity.common.java.logging.RequestContext;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2ResendCodeCommandParameters;
-import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SelectMFAMethodCommandParameters;
+import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SelectAuthMethodCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SignInAfterResetPasswordCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SignInAfterSignUpCommandParameters;
 import com.microsoft.identity.common.java.nativeauth.commands.parameters.NativeAuthV2SubmitAttributesCommandParameters;
@@ -659,7 +659,6 @@ public class CommandParametersTest {
                 final NativeAuthPublicClientApplicationConfiguration configuration = getNativeAuthConfiguration(NATIVE_AUTH_CONFIG_FILE);
                 final OAuth2TokenCache tokenCache = getCache();
                 final String username = "username@example.com";
-                final char[] password = "Password123!".toCharArray();
                 final List<String> scopes = Arrays.asList("api://scope/read", "offline_access");
                 final ClaimsRequest claimsRequest = getAccessTokenClaimsRequest("xms_cc", "cp1");
 
@@ -668,13 +667,11 @@ public class CommandParametersTest {
                                 configuration,
                                 tokenCache,
                                 username,
-                                password,
                                 scopes,
                                 claimsRequest
                         );
 
                 Assert.assertEquals(username, commandParameters.username);
-                Assert.assertSame(password, commandParameters.password);
                 Assert.assertEquals(scopes, commandParameters.scopes);
                 Assert.assertEquals(
                         ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest),
@@ -715,7 +712,7 @@ public class CommandParametersTest {
         }
 
         @Test
-        public void testCreateNativeAuthV2SelectMFAMethodCommandParameters_CommandParamsContainsExpectedParams() throws ClientException {
+        public void testCreateNativeAuthV2SelectAuthMethodCommandParameters_CommandParamsContainsExpectedParams() throws ClientException {
             final NativeAuthPublicClientApplicationConfiguration configuration = getNativeAuthConfiguration(NATIVE_AUTH_CONFIG_FILE);
             final OAuth2TokenCache tokenCache = getCache();
             final String methodId = "email-1";
@@ -725,8 +722,8 @@ public class CommandParametersTest {
             final NativeAuthV2ContinuationState continuationState =
                     getNativeAuthV2ContinuationState(correlationId, scopes, claimsRequestJson);
 
-            final NativeAuthV2SelectMFAMethodCommandParameters commandParameters =
-                    CommandParametersAdapter.createNativeAuthV2SelectMFAMethodCommandParameters(
+            final NativeAuthV2SelectAuthMethodCommandParameters commandParameters =
+                    CommandParametersAdapter.createNativeAuthV2SelectAuthMethodCommandParameters(
                             configuration,
                             tokenCache,
                             methodId,
@@ -861,8 +858,6 @@ public class CommandParametersTest {
                 );
 
         Assert.assertSame(continuationState, commandParameters.continuationState);
-        // The reset-password flow requests no scopes or claims at its start, so when the app
-        // supplies none at this step there are none to send.
         Assert.assertNull(commandParameters.scopes);
         Assert.assertNull(commandParameters.claimsRequestJson);
         Assert.assertEquals(configuration.getChallengeTypes(), commandParameters.challengeType);
@@ -871,31 +866,25 @@ public class CommandParametersTest {
     }
 
     @Test
-    public void testCreateNativeAuthV2SignInAfterResetPasswordCommandParameters_UsesSuppliedScopesAndClaims() throws ClientException {
+    public void testCreateNativeAuthV2SignInAfterResetPasswordCommandParameters_DoesNotForwardContinuationScopesAndClaims() throws ClientException {
         final NativeAuthPublicClientApplicationConfiguration configuration = getNativeAuthConfiguration(NATIVE_AUTH_CONFIG_FILE);
         final OAuth2TokenCache tokenCache = getCache();
         final String correlationId = "00000000-0000-0000-0000-000000000006";
-        final NativeAuthV2ContinuationState continuationState =
-                getNativeAuthV2ContinuationState(correlationId, Collections.emptyList(), null);
-
         final List<String> scopes = Arrays.asList("api://scope/read", "offline_access");
         final ClaimsRequest claimsRequest = getAccessTokenClaimsRequest("xms_cc", "cp1");
+        final NativeAuthV2ContinuationState continuationState =
+                getNativeAuthV2ContinuationState(correlationId, scopes,
+                        ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest));
 
         final NativeAuthV2SignInAfterResetPasswordCommandParameters commandParameters =
                 CommandParametersAdapter.createNativeAuthV2SignInAfterResetPasswordCommandParameters(
                         configuration,
                         tokenCache,
-                        continuationState,
-                        scopes,
-                        claimsRequest
+                        continuationState
                 );
 
-        // This step is the sole source of scopes and claims for the reset-password flow.
-        Assert.assertEquals(scopes, commandParameters.scopes);
-        Assert.assertEquals(
-                ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest),
-                commandParameters.claimsRequestJson
-        );
+        Assert.assertNull(commandParameters.scopes);
+        Assert.assertNull(commandParameters.claimsRequestJson);
         Assert.assertSame(continuationState, commandParameters.continuationState);
         Assert.assertEquals(correlationId, commandParameters.getCorrelationId());
     }
@@ -911,7 +900,6 @@ public class CommandParametersTest {
             final NativeAuthPublicClientApplicationConfiguration configuration = getNativeAuthConfiguration(NATIVE_AUTH_CONFIG_FILE);
             final OAuth2TokenCache tokenCache = getCache();
             final String username = "username@example.com";
-            final char[] password = "Password123!".toCharArray();
             final Map<String, String> attributes = new HashMap<>();
             attributes.put("city", "Redmond");
 
@@ -920,12 +908,10 @@ public class CommandParametersTest {
                             configuration,
                             tokenCache,
                             username,
-                            password,
                             attributes
                     );
 
             Assert.assertEquals(username, commandParameters.username);
-            Assert.assertSame(password, commandParameters.password);
             Assert.assertSame(attributes, commandParameters.attributes);
             // Sign-up requests no scopes or claims at its start; they are supplied at the
             // sign-in-after-sign-up step instead, matching the reset-password flow and MSAL iOS.
@@ -974,27 +960,21 @@ public class CommandParametersTest {
         final NativeAuthPublicClientApplicationConfiguration configuration = getNativeAuthConfiguration(NATIVE_AUTH_CONFIG_FILE);
         final OAuth2TokenCache tokenCache = getCache();
         final String correlationId = "00000000-0000-0000-0000-000000000023";
-        final NativeAuthV2ContinuationState continuationState =
-                getNativeAuthV2ContinuationState(correlationId, Collections.emptyList(), null);
-
         final List<String> scopes = Arrays.asList("api://scope/read", "offline_access");
         final ClaimsRequest claimsRequest = getAccessTokenClaimsRequest("xms_cc", "cp1");
+        final NativeAuthV2ContinuationState continuationState =
+                getNativeAuthV2ContinuationState(correlationId, scopes,
+                        ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest));
 
         final NativeAuthV2SignInAfterSignUpCommandParameters commandParameters =
                 CommandParametersAdapter.createNativeAuthV2SignInAfterSignUpCommandParameters(
                         configuration,
                         tokenCache,
-                        continuationState,
-                        scopes,
-                        claimsRequest
+                        continuationState
                 );
 
-        // Sign-in-after-sign-up is the sole source of scopes and claims for the sign-up flow.
-        Assert.assertEquals(scopes, commandParameters.scopes);
-        Assert.assertEquals(
-                ClaimsRequest.getJsonStringFromClaimsRequest(claimsRequest),
-                commandParameters.claimsRequestJson
-        );
+        Assert.assertNull(commandParameters.scopes);
+        Assert.assertNull(commandParameters.claimsRequestJson);
         Assert.assertSame(continuationState, commandParameters.continuationState);
         Assert.assertEquals(correlationId, commandParameters.getCorrelationId());
         Assert.assertSame(tokenCache, commandParameters.getOAuth2TokenCache());

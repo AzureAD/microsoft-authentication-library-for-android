@@ -13,6 +13,10 @@
     <string name="delivery_status">Delivery: %1$s</string>
     <string name="tap_status">Notification tap: %1$s</string>
     <string name="add_title">Add work or school account</string>
+    <string name="msal_sign_in">Sign in with MSAL</string>
+    <string name="delete_method">Delete MFA method</string>
+    <string name="delete_confirm">Delete</string>
+    <string name="delete_warning">Remove this method from Microsoft Graph and this phone? Keep another sign-in method. This does not remove your MSAL account.</string>
     <string name="qr_hint">Paste activation QR text (not a camera scanner)</string>
     <string name="register_qr">Register QR text</string>
     <string name="code_hint">Activation code</string>

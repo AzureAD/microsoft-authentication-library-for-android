@@ -3,6 +3,7 @@
      Licensed under the MIT License. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application
         android:name=".MfaSampleApplication"
         android:allowBackup="false"
@@ -11,6 +12,14 @@
         android:theme="@style/Theme.MfaSample"
         android:networkSecurityConfig="@xml/live_page_network_security"
         android:usesCleartextTraffic="false">
+        <activity android:name="com.microsoft.identity.client.BrowserTabActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="msauth" android:host="${applicationId}" android:path="/${mfaSignature}" />
+            </intent-filter>
+        </activity>
         <activity android:name=".NotificationTapActivity" android:exported="false"
             android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.NoDisplay" />
         <activity

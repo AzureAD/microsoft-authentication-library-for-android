@@ -27,7 +27,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.microsoft.identity.nativeauth.mfa.MfaAuthSession
-import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
+import com.microsoft.identity.nativeauth.mfa.MfaRegistrationResult
 import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import com.microsoft.identity.mfa.sample.databinding.ActivityMainBinding
 import kotlinx.coroutines.flow.collect
@@ -46,6 +46,8 @@ class MainActivity : AppCompatActivity() {
     private var lastSessions: List<MfaAuthSession>? = null
     private var embeddedPage: EmbeddedSetupPage? = null
     private var confirmation: AlertDialog? = null
+    private var deletion: AlertDialog? = null
+    private val deleteButtons = mutableListOf<Button>()
     private var confirmationId: String? = null
     private var portalPage: RealPortalPage? = null
     private lateinit var portalUi: PortalEnrollmentUi
@@ -70,16 +72,22 @@ class MainActivity : AppCompatActivity() {
         portalUi = PortalEnrollmentUi(this, model.portalHandoff,
             model::portalRegistrationReady, model::confirmPortal)
         binding.modeLabel.text = model.environment.modeLabel
-        binding.registerQr.setOnClickListener {
-            val input = MfaRegistrationParameters.QrCode(binding.qrInput.text.toString())
+        binding.signIn.setOnClickListener {
             clearActivationInputs()
+            model.signIn(BrowserSignIn(this))
+        }
+        binding.registerQr.setOnClickListener {
+            val input = model.selection.value?.qr(binding.qrInput.text.toString()) ?: return@setOnClickListener
+            clearActivationInputs()
+            if (input.text.isBlank()) return@setOnClickListener model.reportInvalidInput()
             model.register(input)
         }
         binding.registerManual.setOnClickListener {
-            val input = MfaRegistrationParameters.Activation(
+            val input = model.selection.value?.manual(
                 binding.codeInput.text.toString(), binding.urlInput.text.toString()
-            )
+            ) ?: return@setOnClickListener
             clearActivationInputs()
+            if (input.code.isBlank() || input.url.isBlank()) return@setOnClickListener model.reportInvalidInput()
             model.register(input)
         }
         binding.openEmbeddedSetup.setOnClickListener { prepareSetup(SetupSource.EMBEDDED) }
@@ -131,8 +139,12 @@ class MainActivity : AppCompatActivity() {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
                     model.environment.setup.collect { setup ->
-                        binding.setupStatus.text = if (setup == SampleSetup.FIREBASE_SETUP_REQUIRED)
-                            getString(R.string.setup_required) else "Push setup: ${setup.name}"
+                        binding.setupStatus.text = when (setup) {
+                            SampleSetup.FIREBASE_SETUP_REQUIRED -> getString(R.string.setup_required)
+                            SampleSetup.REENROLLMENT_REQUIRED -> "Re-enrollment required — replace marked methods, then retry push setup."
+                            SampleSetup.UPDATE_UNCERTAIN -> "UPDATE_UNCERTAIN — do not retry. Contact the service owner."
+                            else -> "Push setup: ${setup.name}"
+                        }
                         updateButtons()
                     }
                 }
@@ -143,14 +155,18 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    model.accounts.collect { accounts ->
-                        binding.accounts.text = when {
-                            accounts == null -> getString(R.string.accounts_unavailable)
-                            accounts.isEmpty() -> getString(R.string.no_accounts)
-                            else -> accounts.joinToString("\n") { "${it.accountName.take(160)} · ${it.username.take(160)}" }
+                    model.selection.collect {
+                        binding.identity.text = when {
+                            !BuildConfig.MSAL_CONFIGURED -> "MSAL setup required — configure client, tenant and signing hash in local.properties."
+                            BuildConfig.CUSTOMER_APP_ID.isEmpty() -> "Enrollment blocked — set the provisioned mfaCustomerAppId in local.properties."
+                            it == null -> "Sign in before using any enrollment option."
+                            else -> "Signed in: ${it.account.username}"
                         }
+                        updateButtons()
                     }
                 }
+                launch { model.accounts.collect { renderMethods() } }
+                launch { model.environment.staleMethods.collect { renderMethods() } }
                 launch { model.sessions.collect { renderSessions(it) } }
                 launch { model.delivery.collect { binding.deliveryStatus.text = getString(R.string.delivery_status, it) } }
                 launch { model.tap.collect { binding.tapStatus.text = getString(R.string.tap_status, it) } }
@@ -185,6 +201,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateButtons() {
         val available = !model.busy.value
+        binding.signIn.isEnabled = model.canChooseAccount() && BuildConfig.MSAL_CONFIGURED &&
+            BuildConfig.CUSTOMER_APP_ID.isNotEmpty()
+        deleteButtons.forEach { it.isEnabled = model.canChooseAccount() && BuildConfig.MSAL_CONFIGURED }
         binding.registerQr.isEnabled = model.registrationReady() && model.handoff.requests.canPrepare()
         binding.registerManual.isEnabled = binding.registerQr.isEnabled
         binding.openEmbeddedSetup.isEnabled = model.pageRegistrationReady() && model.handoff.requests.canPrepare()
@@ -193,13 +212,50 @@ class MainActivity : AppCompatActivity() {
         binding.clearSetup.isEnabled = model.handoff.location.value != null
         confirmation?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = model.pageRegistrationReady()
         portalUi.updateButtons()
-        binding.openEntraWebView.isEnabled = portalPage == null && embeddedPage == null
+        binding.openEntraWebView.isEnabled = portalPage == null && embeddedPage == null &&
+            model.portalRegistrationReady()
         binding.showPortalStatus.isEnabled = model.portalHandoff.state.value.requestId != null
         binding.refresh.isEnabled = available
         binding.retrySetup.isEnabled = available && model.environment.setup.value in setOf(
             SampleSetup.FIREBASE_SETUP_REQUIRED, SampleSetup.TOKEN_ACQUISITION_FAILED,
-            SampleSetup.UPDATE_COMPLETE, SampleSetup.CHANGED_TOKEN_UPDATE_COMPLETE)
+            SampleSetup.UPDATE_COMPLETE, SampleSetup.CHANGED_TOKEN_UPDATE_COMPLETE, SampleSetup.REENROLLMENT_REQUIRED)
         decisionButtons.forEach { it.isEnabled = available }
+    }
+
+    private fun renderMethods() {
+        val rows = model.accounts.value
+        binding.accounts.text = when {
+            rows == null -> getString(R.string.accounts_unavailable)
+            rows.isEmpty() -> getString(R.string.no_accounts)
+            else -> ""
+        }
+        binding.methods.removeAllViews()
+        deleteButtons.clear()
+        rows.orEmpty().forEach { method ->
+            val label = "${method.accountName.take(160)} · ${method.username.take(160)}\nMethod: ${method.registrationId}"
+            binding.methods.addView(TextView(this).apply {
+                isSaveEnabled = false
+                text = if (method.registrationId in model.environment.staleMethods.value)
+                    "$label\nRe-enrollment required" else label
+            })
+            val button = Button(this).apply {
+                setText(R.string.delete_method)
+                setOnClickListener { confirmDelete(method, label) }
+            }
+            binding.methods.addView(button)
+            deleteButtons.add(button)
+        }
+        updateButtons()
+    }
+
+    private fun confirmDelete(method: MfaRegistrationResult, label: String) {
+        if (deletion?.isShowing == true) return
+        deletion = AlertDialog.Builder(this)
+            .setTitle(R.string.delete_method)
+            .setMessage("$label\n\n${getString(R.string.delete_warning)}")
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.delete_confirm) { _, _ -> model.delete(method, BrowserSignIn(this)) }
+            .create().also { it.showSecurely() }
     }
 
     private fun renderSessions(sessions: List<MfaAuthSession>) {
@@ -351,13 +407,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prepareSetup(source: SetupSource) {
+        val enrollment = model.selection.value ?: return
         val qr = binding.qrInput.text.toString()
         val code = binding.codeInput.text.toString()
         val url = binding.urlInput.text.toString()
         clearActivationInputs()
         val input = when {
-            qr.isNotBlank() && code.isBlank() && url.isBlank() -> MfaRegistrationParameters.QrCode(qr)
-            qr.isBlank() && code.isNotBlank() && url.isNotBlank() -> MfaRegistrationParameters.Activation(code, url)
+            qr.isNotBlank() && code.isBlank() && url.isBlank() -> enrollment.qr(qr)
+            qr.isBlank() && code.isNotBlank() && url.isNotBlank() -> enrollment.manual(code, url)
             else -> {
                 model.reportInvalidInput()
                 return
@@ -419,8 +476,8 @@ class MainActivity : AppCompatActivity() {
         confirmationId = request.id
         confirmation = AlertDialog.Builder(this)
             .setTitle(R.string.native_setup_confirmation)
-            .setMessage(if (request.source == SetupSource.EMBEDDED)
-                R.string.confirm_embedded_setup else R.string.confirm_browser_setup)
+            .setMessage("${model.selection.value?.account?.username}\n\n" + getString(
+                if (request.source == SetupSource.EMBEDDED) R.string.confirm_embedded_setup else R.string.confirm_browser_setup))
             .setPositiveButton(R.string.continue_setup) { _, _ -> model.confirmSetup(request.id) }
             .setNegativeButton(android.R.string.cancel) { _, _ -> model.handoff.requests.cancel(request.id) }
             .setOnCancelListener { model.handoff.requests.cancel(request.id) }
@@ -435,6 +492,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        deletion?.dismiss()
         portalApproval?.dismiss()
         portalUi.dispose()
         portalPage?.dispose()

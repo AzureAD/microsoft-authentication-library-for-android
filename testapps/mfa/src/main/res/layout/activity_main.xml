@@ -36,10 +36,16 @@
             android:paddingTop="16dp" android:text="@string/accounts_title" android:textSize="20sp" android:textStyle="bold" />
         <TextView android:id="@+id/accounts" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/accounts_unavailable" android:saveEnabled="false" />
+        <LinearLayout android:id="@+id/methods" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical" />
         <Button android:id="@+id/refresh" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/refresh" />
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:paddingTop="16dp" android:text="@string/add_title" android:textSize="20sp" android:textStyle="bold" />
+        <TextView android:id="@+id/identity" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:saveEnabled="false" android:accessibilityLiveRegion="polite" />
+        <Button android:id="@+id/signIn" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/msal_sign_in" />
         <EditText android:id="@+id/qrInput" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:hint="@string/qr_hint" android:inputType="textVisiblePassword|textMultiLine"
             android:importantForAutofill="no" android:saveEnabled="false" android:maxLength="16384" />

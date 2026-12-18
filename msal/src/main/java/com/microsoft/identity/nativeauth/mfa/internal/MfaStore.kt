@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 internal interface MfaStore {
     suspend fun load(): MfaStoredState
     suspend fun save(state: MfaStoredState)
+    suspend fun saveConfirmedDeletion(state: MfaStoredState) = save(state)
 }
 
 internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
@@ -43,12 +44,16 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
         }
     }
 
-    override suspend fun save(state: MfaStoredState) = io {
+    override suspend fun save(state: MfaStoredState) = write(state, confirmedDeletion = false)
+
+    override suspend fun saveConfirmedDeletion(state: MfaStoredState) = write(state, confirmedDeletion = true)
+
+    private suspend fun write(state: MfaStoredState, confirmedDeletion: Boolean) = io {
         state.validate()
         val plain = gson.toJson(state).toByteArray(Charsets.UTF_8)
         val encrypted = try { crypto.encrypt(plain) } finally { plain.fill(0) }
         requireMfa(encrypted.size <= STORE_LIMIT, MfaErrorCode.STORAGE_FAILURE)
-        durableFile.write(encrypted)
+        durableFile.write(encrypted, if (confirmedDeletion) state else null)
     }
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
@@ -61,7 +66,13 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
         val root = json.asJsonObject
         val version = root.get("version")
         requireMfa(version != null && version.isJsonPrimitive && version.asJsonPrimitive.isNumber &&
-            version.asString == "1", MfaErrorCode.STORAGE_FAILURE)
+            version.asString in setOf("1", "2"), MfaErrorCode.STORAGE_FAILURE)
+        if (version.asString == "2" || root.has("deletedUpdateRoutes")) {
+            val guards = root.get("deletedUpdateRoutes")
+            requireMfa(guards != null && guards.isJsonArray && guards.asJsonArray.all {
+                it.isJsonPrimitive && it.asJsonPrimitive.isString
+            }, MfaErrorCode.STORAGE_FAILURE)
+        }
         val accounts = root.get("accounts")
         val submitted = root.get("submitted")
         requireMfa(accounts != null && accounts.isJsonArray && submitted != null && submitted.isJsonArray,
@@ -69,8 +80,8 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
         root.get("token")?.let { requiredString(root, "token") }
         for (account in accounts.asJsonArray) {
             requireMfa(account.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
-            if (account.asJsonObject.has("tokenUpdateEndpoint")) {
-                requiredString(account.asJsonObject, "tokenUpdateEndpoint")
+            for (field in listOf("tokenUpdateEndpoint", "customerAppId", "firstRotationScope")) {
+                if (account.asJsonObject.has(field)) requiredString(account.asJsonObject, field)
             }
             for (field in listOf("id", "name", "username", "secret", "tenantId", "objectId",
                 "endpoint", "token", "previousToken", "dosPreventer", "groupKey", "replicationScope", "routingHint", "countryCode")) {
@@ -81,6 +92,16 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
             requireMfa(id.isJsonPrimitive && id.asJsonPrimitive.isString &&
                 id.asString.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")),
                 MfaErrorCode.STORAGE_FAILURE)
+        }
+        // Stores written before per-request routing omit this field.
+        root.get("routes")?.let { routes ->
+            requireMfa(routes.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
+            for ((_, route) in routes.asJsonObject.entrySet()) {
+                requireMfa(route.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
+                for (field in listOf("accountId", "endpoint", "replicationScope", "routingHint", "countryCode")) {
+                    requiredString(route.asJsonObject, field)
+                }
+            }
         }
         for (field in listOf("enrollments", "blockedTokenUpdates")) {
             val values = root.get(field)

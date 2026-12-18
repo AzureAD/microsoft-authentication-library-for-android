@@ -63,8 +63,7 @@ import kotlinx.coroutines.withContext
 /**
  * State that requires the user to submit a password.
  *
- * A rejected sign-in password is a [NativeAuthErrorV2] classified by
- * [NativeAuthErrorV2.isInvalidCredentials]; a rejected new sign-up password is classified by
+ * A rejected sign-in or new sign-up password is a [NativeAuthErrorV2] classified by
  * [NativeAuthErrorV2.isInvalidPassword]. The caller retries on this same state instance;
  * no error result carries a next state.
  */
@@ -172,27 +171,23 @@ class PasswordRequiredStateV2 internal constructor(
                     is NativeAuthV2CommandResult.Complete -> {
                         mapCompleteResult(result)
                     }
-                    is NativeAuthV2CommandResult.MFARequired -> {
-                        val authMethods = result.authMethods.toListOfV2AuthMethods()
-                        NativeAuthResultV2.MFARequired(
-                            nextState = MFARequiredStateV2(
-                                continuationState = result.continuationState,
-                                authMethods = authMethods,
-                                scenario = scenario,
-                                config = config
-                            ),
-                            scenario = scenario
+                    is NativeAuthV2CommandResult.AuthMethodSelectionRequired -> NativeAuthResultV2.AuthMethodSelectionRequired(
+                        AuthMethodSelectionRequiredStateV2(
+                            result.continuationState, result.authMethods.toListOfV2AuthMethods(), config, scenario
                         )
-                    }
+                    )
                     is NativeAuthV2CommandResult.IncorrectPassword -> {
                         NativeAuthErrorV2(
-                            errorType = com.microsoft.identity.nativeauth.statemachine.errors.SignInErrorTypes.INVALID_CREDENTIALS,
+                            errorType = ErrorTypes.INVALID_PASSWORD,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = scenario,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
-                            subError = result.subError
+                            subError = result.subError,
+                            attributeValidationDetails = result.attributeValidationDetails
                         )
                     }
                     is NativeAuthV2CommandResult.NotImplemented -> {
@@ -207,6 +202,9 @@ class PasswordRequiredStateV2 internal constructor(
                     is INativeAuthCommandResult.Redirect -> {
                         NativeAuthErrorV2(
                             errorType = ErrorTypes.BROWSER_REQUIRED,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
+                            errorCodes = result.errorCodes,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
@@ -215,10 +213,16 @@ class PasswordRequiredStateV2 internal constructor(
                     }
                     is INativeAuthCommandResult.APIError -> {
                         NativeAuthErrorV2(
+                            errorType = if (result.error == "invalidGrant" &&
+                                result.subError == "invalidUserNameOrPassword") {
+                                ErrorTypes.INVALID_PASSWORD
+                            } else null,
                             error = result.error,
                             errorMessage = result.errorDescription,
                             correlationId = result.correlationId,
                             scenario = scenario,
+                            traceId = result.traceId,
+                            timestamp = result.timestamp,
                             errorCodes = result.errorCodes,
                             exception = result.exception,
                             subError = result.subError,
@@ -278,6 +282,12 @@ class PasswordRequiredStateV2 internal constructor(
         val rawCommandResult = CommandDispatcher.submitSilentReturningFuture(command).getCancellable()
         coroutineContext.ensureActive()
         return when (val result = rawCommandResult.checkAndWrapCommandResultType<NativeAuthV2SubmitAttributesCommandResult>()) {
+            is NativeAuthV2CommandResult.AuthMethodSelectionRequired ->
+                result.toExistingAccountResult(config)
+            is NativeAuthV2CommandResult.ExistingAccountCodeRequired ->
+                result.toExistingAccountResult(config)
+            is NativeAuthV2CommandResult.ExistingAccountPasswordRequired ->
+                result.toExistingAccountResult(config)
             is NativeAuthV2CommandResult.StrongAuthRegistrationRequired ->
                 result.toRegistrationResult(scenario, config)
             is NativeAuthV2CommandResult.SignInAfterSignUpRequired -> {
@@ -309,35 +319,16 @@ class PasswordRequiredStateV2 internal constructor(
                 )
             }
             is NativeAuthV2CommandResult.AttributesInvalid -> {
-                val onlyPasswordIsInvalid = result.invalidAttributes.isNotEmpty() &&
-                    result.invalidAttributes.all { it.equals("password", ignoreCase = true) }
-                if (onlyPasswordIsInvalid) {
-                    NativeAuthErrorV2(
-                        errorType = if (result.attributeValidationDetails == null) ErrorTypes.INVALID_PASSWORD else SignUpErrorTypes.INVALID_ATTRIBUTES,
-                        error = result.error,
-                        errorMessage = result.errorDescription,
-                        correlationId = result.correlationId,
-                        scenario = scenario,
-                        errorCodes = result.errorCodes,
-                        subError = result.subError,
-                        attributeValidationDetails = result.attributeValidationDetails
-                    )
-                } else {
-                    NativeAuthResultV2.AttributesInvalid(
-                        nextState = AttributesInvalidStateV2(result.continuationState, scenario, config),
-                        scenario = scenario,
-                        invalidAttributes = result.invalidAttributes,
-                        error = NativeAuthErrorV2.fromAttributeError(result, scenario)
-                    )
-                }
+                NativeAuthErrorV2.fromAttributeError(result, scenario)
             }
             is NativeAuthV2CommandResult.UserAlreadyExists -> {
                 NativeAuthErrorV2(
-                    errorType = SignUpErrorTypes.USER_ALREADY_EXISTS,
                     error = result.error,
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
                     scenario = scenario,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
                     errorCodes = result.errorCodes,
                     subError = result.subError,
                     attributeValidationDetails = result.attributeValidationDetails
@@ -364,6 +355,9 @@ class PasswordRequiredStateV2 internal constructor(
             is INativeAuthCommandResult.Redirect -> {
                 NativeAuthErrorV2(
                     errorType = ErrorTypes.BROWSER_REQUIRED,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
+                    errorCodes = result.errorCodes,
                     error = result.error,
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
@@ -376,6 +370,8 @@ class PasswordRequiredStateV2 internal constructor(
                     errorMessage = result.errorDescription,
                     correlationId = result.correlationId,
                     scenario = scenario,
+                    traceId = result.traceId,
+                    timestamp = result.timestamp,
                     errorCodes = result.errorCodes,
                     exception = result.exception,
                     subError = result.subError,

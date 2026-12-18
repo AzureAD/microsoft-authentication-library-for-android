@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.mfa.sample
 
-import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import java.io.ByteArrayInputStream
 import org.junit.Assert.*
 import org.junit.Test
@@ -73,7 +72,7 @@ class LiveSetupPageTest {
         for (source in SetupSource.values()) {
             sessions.clear()
             val request = requireNotNull(sessions.prepare(
-                MfaRegistrationParameters.Activation(marker, "https://native-only.invalid/$marker"), source
+                enrollment.manual(marker, "https://native-only.invalid/$marker"), source
             ))
             val page = SetupPage.render(request, "com.example.authorized")
             assertFalse(page.body.contains(marker))

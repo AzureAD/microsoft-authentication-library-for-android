@@ -3,9 +3,9 @@
 package com.microsoft.identity.nativeauth.mfa.internal
 
 import com.microsoft.identity.nativeauth.mfa.internal.MfaApprovalBlockReason.*
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
-import okio.ByteString.Companion.decodeBase64
 
 /** Bounded, conservative reader: unknown requirements never authorize approval. */
 internal object MfaCredentialPolicy {
@@ -15,11 +15,13 @@ internal object MfaCredentialPolicy {
     fun blockedReasons(
         encoded: String?, numberMatching: Boolean
     ): Set<MfaApprovalBlockReason> {
-        if (encoded.isNullOrEmpty()) return emptySet()
+        // SAS may return an empty policy alongside number matching; Microsoft Authenticator treats it as
+        // carrying no extra requirement. Absent challenges still leave the request unauthorized.
+        if (encoded.isNullOrBlank()) return if (numberMatching) emptySet() else setOf(UNKNOWN_POLICY)
         return try {
             valid(encoded.length <= ((MAX_BYTES + 2) / 3) * 4 &&
                 encoded.matches(Regex("[A-Za-z0-9_+/\\-]+={0,2}")))
-            val bytes = encoded.decodeBase64()?.toByteArray() ?: throw InvalidPolicy(MALFORMED_POLICY)
+            val bytes = decodeBase64(encoded) ?: throw InvalidPolicy(MALFORMED_POLICY)
             valid(bytes.isNotEmpty() && bytes.size <= MAX_BYTES)
             val blocked = linkedSetOf<MfaApprovalBlockReason>()
             var hasSignInPolicy = false
@@ -157,6 +159,33 @@ internal object MfaCredentialPolicy {
 
     private fun valid(value: Boolean, reason: MfaApprovalBlockReason = MALFORMED_POLICY) {
         if (!value) throw InvalidPolicy(reason)
+    }
+
+    // Accepts the standard and URL-safe alphabets, with or without padding, on every API level.
+    private fun decodeBase64(text: String): ByteArray? {
+        val data = text.trimEnd('=')
+        if (data.length % 4 == 1) return null
+        val output = ByteArrayOutputStream(data.length * 3 / 4)
+        var buffer = 0
+        var bits = 0
+        for (character in data) {
+            val value = when (character) {
+                in 'A'..'Z' -> character - 'A'
+                in 'a'..'z' -> character - 'a' + 26
+                in '0'..'9' -> character - '0' + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            buffer = (buffer shl 6) or value
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                output.write((buffer shr bits) and 0xff)
+            }
+            buffer = buffer and ((1 shl bits) - 1)
+        }
+        return output.toByteArray()
     }
 }
 

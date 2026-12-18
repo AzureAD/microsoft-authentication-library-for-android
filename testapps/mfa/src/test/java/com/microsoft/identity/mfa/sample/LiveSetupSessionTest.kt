@@ -2,14 +2,13 @@
 // Licensed under the MIT License.
 package com.microsoft.identity.mfa.sample
 
-import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import org.junit.Assert.*
 import org.junit.Test
 
 class LiveSetupSessionTest {
     private var time = 0L
     private val sessions = LiveSetupSession { time }
-    private val input = MfaRegistrationParameters.QrCode("native-only-unit-test-marker")
+    private val input = enrollment.qr("native-only-unit-test-marker")
 
     @Test
     fun requestRequiresExactUriSourceAndExplicitConfirmation() {

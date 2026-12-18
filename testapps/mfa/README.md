@@ -7,25 +7,12 @@ It does not sign in to a relying app or issue its token.
 Use a separate browser to verify that the *same* sign-in reached the protected page
 after approval, or was rejected after denial.
 
-**Current build (`ec281ba4d`):** Enrollment, sign-in decisions and push updates
-are available. There is no MSAL account picker for enrollment or Graph deletion UI.
-The host descends from phase 1 (`c8574352d`), live same-device (`2a71d22f3`),
-retained portal (`f029171f1`) and deep-link-only (`3fb5081d8a8acca1b6b4232942a804e1f9983ece`).
-The deep-link POC recorded a tester-confirmed live pass. That was the **old client**;
-it is not a pass for this port. The deletion/compatibility work is not used.
-The experimental MFA sources, consumer rules and SDK dependencies here match
-[the SDK revision](https://github.com/AzureAD/microsoft-authentication-library-for-android/commit/6bc7d60aa3c88d15695aa90c60ea4fdb52c169bd)
-from AzureAD/microsoft-authentication-library-for-android#2653. There is no runtime
-standalone `:mfa` dependency, mock mode, policy override or alternative transport.
-
-**Planned build (for review, not a live pass):** Apply the enrollment and token
-changes from AzureAD/microsoft-authentication-library-for-android#2678 (`5bc1eb562`)
-on top of AzureAD/microsoft-authentication-library-for-android#2674 (`ad8ad1b7d`,
-Graph deletion). The two tips diverge at `8df94696f`. The former still pins
-Common `62e8c02ad` from the closed, unmerged
-AzureAD/microsoft-authentication-library-common-for-android#3403. Use the latter's
-Common pin (`c643c72a6`, matching `dev` at review), not the stale transport or
-this host's old pin (`1b7310fed`). Verify the integrated build before testing.
+**Testing branch, not a live pass.** The host at `d3dd965e8` uses Graph deletion
+from AzureAD/microsoft-authentication-library-for-android#2674 (`ad8ad1b7d`) and
+the enrollment and token delta from AzureAD/microsoft-authentication-library-for-android#2678
+(`8df94696f` to `5bc1eb562`), with Common `c643c72a6`. Use EEID pairing data,
+not legacy activation URLs. There is no runtime standalone `:mfa` dependency,
+mock mode, policy override or alternative transport.
 
 ## Configure, verify and install
 
@@ -38,16 +25,36 @@ this host's old pin (`1b7310fed`). Verify the integrated build before testing.
    only install it for live testing if that exact signer is provisioned.
 2. From the standalone **MSAL repository root**, initialize the pinned Common
    submodule (`git submodule update --init --recursive`). Use JDK 17, Android SDK 36
-   and the configured repository feeds. Do not change feed or certificate validation.
+   and the configured repository feeds. On Windows ARM use an x64 JDK 17 for
+   Robolectric's native Conscrypt library. Do not change feed or certificate validation.
 3. Check `git check-ignore testapps/mfa/src/live/google-services.json` **before** placing
    the approved Firebase Android *client* file at `testapps\mfa\src\live\google-services.json`.
    It must match the installed package. Never commit it, a signing key, service-account
    file, activation input or capture of a live request. Without the file the app builds
    but reports **Firebase setup required**; it cannot complete live enrollment.
+4. Run `git check-ignore local.properties` from the standalone MSAL root. In that
+   ignored file, keep `sdk.dir` if present and add only the owner-approved public
+   client settings below. Never enter a client secret, private key or token.
+
+| `local.properties` key | Value |
+|---|---|
+| `mfaClientId` | Dedicated public MSAL client application GUID with delegated Graph `User.Read` for sign-in |
+| `mfaTenantId` | Commercial work/school tenant GUID for enrollment |
+| `mfaSignatureHash` | Raw standard Base64 SHA-1 signing certificate hash, including trailing `=`; not URL encoded |
+| `mfaCustomerAppId` | Onboarded customer Entra application ID, a nonzero dashed GUID, not inferred from any other setting |
+| `mfaSampleApplicationId` | Optional dedicated package override, matching Firebase, MSAL and service provisioning |
+
+Register `msauth://<installed-package>/<URL-encoded-signature-hash>` for the
+approved package and signer. The build generates `raw/auth_config.json` and a
+matching raw manifest redirect path. This test uses **browser-only** MSAL
+authorization (multiple-account mode, broker disabled), separate from the portal
+WebView. Missing MSAL configuration disables sign-in and deletion. Missing
+customer ID blocks enrollment. Rebuild after any change. The generated public
+settings are packaged in the debug APK; share it only with approved testers.
 
 ```powershell
 .\gradlew.bat :testapps:mfa:assembleLiveDebug :testapps:mfa:testLiveDebugUnitTest
-.\gradlew.bat :msal:testLocalDebugUnitTest --tests 'com.microsoft.identity.nativeauth.mfa.*'
+.\gradlew.bat :msal:testLocalDebugUnitTest --tests 'com.microsoft.identity.nativeauth.mfa.*' --tests 'com.microsoft.identity.client.tokenprovider.*'
 .\gradlew.bat :testapps:mfa:dependencies --configuration liveDebugRuntimeClasspath
 node --test .\testapps\mfa\tools\portal-demo.test.mjs
 Get-FileHash .\testapps\mfa\build\outputs\apk\live\debug\*.apk -Algorithm SHA256
@@ -63,18 +70,10 @@ not provision the package or change its signer. Open **MFA PoC - Live**.
 
 ## Live checklist
 
-Steps marked **Planned** describe proposed controls and results. Skip those steps
-on the current build. Use two disposable accounts, A and B, and keep another
+Use two disposable accounts, A and B, in the provisioned tenant and keep another
 working sign-in method for each before testing deletion.
 
-### Prepare the planned build
-
-Ask the owner for the MSAL client registration, tenant, redirect URI for the
-approved package and signing certificate, and the onboarded customer Entra
-application ID (`customerAppId`, a nonzero dashed GUID). Keep these settings
-in ignored local configuration. Don't guess the customer ID from Firebase,
-the package or the MSAL client ID. If provisioning is missing, mark the test
-blocked. Never substitute another app's identity.
+If provisioning is missing, mark the test blocked. Never substitute another app's identity.
 
 For deletion, the owner must enable delegated Microsoft Graph
 `https://graph.microsoft.com/UserAuthenticationMethod.ReadWrite` and browser-based
@@ -87,10 +86,10 @@ that challenge.
 | Action on phone | What to check |
 |---|---|
 | **Allow visible notifications** (Android 13+); check **MFA sign-in requests** channel | Permission affects tray visibility, not token acquisition or guaranteed delivery. Wait for `UPDATE_COMPLETE` before enrolling. **Retry push setup** reacquires the real token after a setup problem; a token alone does not prove service routing. |
-| **Planned:** Under **Add work or school account**, tap **Sign in with MSAL**. Select A and finish sign-in. | The app shows A. Every enrollment path uses the signed-in tenant ID, tenant-local object ID and username as `MfaExpectedAccount`, plus the configured `customerAppId`. Neither the QR text nor a website session establishes that identity. |
+| Under **Add work or school account**, tap **Sign in with MSAL**. Select A and finish sign-in. | The app shows A. Every enrollment path uses the signed-in tenant ID, tenant-local object ID and username as `MfaExpectedAccount`, plus the configured `customerAppId`. Neither the QR text nor a website session establishes that identity. Sign in again after process death. |
 | In A's hosted setup, get fresh pairing data. Paste the decoded text into **Paste activation QR text (not a camera scanner)**. Tap **Register QR text** once. Keep the app open for validation. | Wait for `REGISTERED` and A under **Accounts and pending requests**. Finish any test challenge in the original setup and verify A's method there. |
-| Repeat for B (in the planned build, first tap **Sign in with MSAL** and select B). Enter B's fresh **Activation code** and **Activation URL**. Tap **Register manual activation**. | Inputs clear. After validation, `REGISTERED` appears, both accounts are listed and B's hosted setup confirms the new method. |
-| **Planned:** On a separate clean assignment, cancel MSAL sign-in or use an owner-provided mismatched test assignment. | No enrollment without a signed-in account. A mismatch stops before confirmation and saves no method. Use fresh pairing data for the next attempt. |
+| Tap **Sign in with MSAL** and select B. Enter B's fresh **Activation code** and **Activation URL**. Tap **Register manual activation**. | Inputs clear. After validation, `REGISTERED` appears, both accounts are listed and B's hosted setup confirms the new method. |
+| On a separate clean assignment, cancel MSAL sign-in or use an owner-provided mismatched test assignment. | No enrollment without a signed-in account. A mismatch stops before service confirmation and saves no method. Use fresh pairing data for the next attempt. |
 | Start a fresh sign-in in another browser. Under **Pending sign-ins**, enter **Number shown in your browser** and tap **Approve** | `DELIVERY_PROCESSED (1)` identifies delivery, not a pull. Check the foreground account. `APPROVED` acknowledges only the decision. Verify the original browser reached the expected page. |
 | On another attempt tap **Refresh accounts / pull requests** → **Deny** | `PULL_COMPLETE` is a successful pull, including an empty one. `DENIED` needs no number. Verify the original browser rejected access. A read/pull error is not an empty success. |
 | With multiple requests, rotate or background the app and tap one request’s notification | `TAP_PROCESSED (1)` and **Opened from notification** identify a fresh fetch for that request. The tray contains no account, number or decision button. Test process restart by retaining app data and the notification, **not** force-stop or clear data. No decision or number is restored. |
@@ -112,14 +111,14 @@ Keep the app running and its data intact for this test:
    or no change is observed, mark rotation unverified.
 2. Wait for `CHANGED_TOKEN_UPDATE_COMPLETE`. Start a new browser sign-in for A.
    Without pulling or enrolling again, approve the new push and verify browser
-   access. Repeat for B. **Planned:** Both phases of the V2 update use each
+   access. Repeat for B. Both phases of the V2 update use each
    registration's saved `customerAppId`.
-3. **Planned:** If the app shows **Re-enrollment required**, get fresh pairing
+3. If the app shows **Re-enrollment required**, get fresh pairing
    data for each affected account and repeat enrollment. Verify the replacement
    by push. If the registration ID changed, delete only the old method before
    retrying rotation. Stop if you can't distinguish the two.
 
-### Planned: Delete one MFA method
+### Delete one MFA method
 
 Start with A and B enrolled. This deletes a real method, not the MSAL account.
 Use separate owner-controlled attempts for error cases.
@@ -134,7 +133,7 @@ Use separate owner-controlled attempts for error cases.
 
 ## Same-device options retained from the host
 
-* **Open Entra in WebView** uses a separate sign-in session. On the supported
+* First **Sign in with MSAL** and finish push setup. **Open Entra in WebView** uses a separate sign-in session. On the supported
   **Pair your account** step choose **Set up using this device**, then **Continue**
   or **Cancel** in the native overlay. Wait for **Enrollment succeeded** before
   manually continuing the original website. **Back to website**, **Review sign-in**
@@ -164,7 +163,7 @@ an uncertain submission.
 `UPDATE_UNCERTAIN` blocks automatic and manual token-update replay, including after
 a process restart. Consult the service owner before recovery. Unsupported policies
 do not produce a deny-only session; do not bypass policy to demonstrate a pass.
-Use supported commercial-cloud endpoints. The current build has no Graph cleanup; have
-the owner reconcile remote methods before clearing local data. Record only build
+Use supported commercial-cloud endpoints. Have the owner reconcile remote methods
+before clearing local data. Record only build
 and APK hashes, anonymized counts, fixed status labels and independent hosted
 outcomes. **Build/unit-test success is not live device, rotation or browser evidence.**

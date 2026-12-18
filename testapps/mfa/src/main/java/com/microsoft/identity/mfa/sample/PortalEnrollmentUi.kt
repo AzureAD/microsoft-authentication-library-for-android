@@ -77,7 +77,7 @@ internal class PortalEnrollmentUi(
         text?.apply {
             visibility = if (compactStatus) View.GONE else View.VISIBLE
             text = if (state.phase == MfaHandoffPhase.AWAITING_CONFIRMATION) {
-                activity.getString(R.string.portal_confirmation_body)
+                "${handoff.username}\n\n${activity.getString(R.string.portal_confirmation_body)}"
             } else statusText(state)
         }
         updateButtons()

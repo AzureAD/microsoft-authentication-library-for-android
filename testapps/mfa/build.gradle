@@ -14,7 +14,10 @@ buildscript {
 apply plugin: 'com.android.application'
 apply plugin: 'kotlin-android'
 
-def liveApplicationId = project.findProperty('mfaSampleApplicationId') ?: 'com.microsoft.identity.mfa.sample.live'
+def local = new Properties()
+def settingsFile = rootProject.file('local.properties')
+if (settingsFile.exists()) settingsFile.withInputStream { local.load(it) }
+def liveApplicationId = project.findProperty('mfaSampleApplicationId') ?: local.mfaSampleApplicationId ?: 'com.microsoft.identity.mfa.sample.live'
 if (liveApplicationId == 'com.azure.authenticator' || project.hasProperty('mfaSamplePolicyProfile') ||
         project.hasProperty('mfaSampleAuthenticatorCompatibility')) {
     throw new GradleException('Use a dedicated provisioned sample identity; no compatibility or policy overrides.')
@@ -23,6 +26,32 @@ if (liveApplicationId == 'com.azure.authenticator' || project.hasProperty('mfaSa
 if (file('src/live/google-services.json').exists()) {
     apply plugin: 'com.google.gms.google-services'
 }
+
+def guid = { value ->
+    value ==~ /(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/ && value != '00000000-0000-0000-0000-000000000000'
+}
+def configured = guid(local.mfaClientId) && guid(local.mfaTenantId) &&
+        local.mfaSignatureHash ==~ /[A-Za-z0-9+\/]{27}=/
+def signature = configured ? local.mfaSignatureHash : 'unconfigured'
+def customer = guid(local.mfaCustomerAppId) ? local.mfaCustomerAppId : ''
+def authJson = configured ? groovy.json.JsonOutput.toJson([
+        client_id: local.mfaClientId,
+        redirect_uri: "msauth://${liveApplicationId}/${java.net.URLEncoder.encode(signature, 'UTF-8')}",
+        account_mode: 'MULTIPLE', authorization_user_agent: 'BROWSER',
+        broker_redirect_uri_registered: false,
+        authorities: [[type: 'AAD', audience: [type: 'AzureADMyOrg', tenant_id: local.mfaTenantId]]]
+]) : '{}'
+def authResources = layout.buildDirectory.dir('generated/mfaAuth')
+tasks.register('generateMfaAuth') {
+    inputs.property('config', authJson)
+    outputs.dir(authResources)
+    doLast {
+        def target = authResources.get().file('raw/auth_config.json').asFile
+        target.parentFile.mkdirs()
+        target.setText(authJson, 'UTF-8')
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'generateMfaAuth' }
 
 android {
     namespace 'com.microsoft.identity.mfa.sample'
@@ -34,7 +63,12 @@ android {
         versionCode 1
         versionName '0.1.0-poc'
         missingDimensionStrategy 'main', 'local'
+        manifestPlaceholders = [mfaSignature: signature]
+        buildConfigField 'boolean', 'MSAL_CONFIGURED', configured.toString()
+        buildConfigField 'String', 'CUSTOMER_APP_ID', "\"${customer}\""
+        buildConfigField 'String', 'TENANT_ID', "\"${configured ? local.mfaTenantId : ''}\""
     }
+    sourceSets.main.res.srcDir authResources
     flavorDimensions 'mode'
     productFlavors {
         live {

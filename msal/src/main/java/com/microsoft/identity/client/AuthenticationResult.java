@@ -26,6 +26,7 @@ import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RestrictTo;
 
 import com.microsoft.identity.common.java.authscheme.TokenAuthenticationScheme;
 import com.microsoft.identity.common.java.cache.ICacheRecord;
@@ -46,6 +47,7 @@ public final class AuthenticationResult implements IAuthenticationResult {
     private static final String TAG = AuthenticationResult.class.getSimpleName();
 
     private final String mTenantId;
+    private final String mLocalAccountId;
     private final AccessTokenRecord mAccessToken;
     private final IAccount mAccount;
     private final UUID mCorrelationId;
@@ -55,6 +57,7 @@ public final class AuthenticationResult implements IAuthenticationResult {
         final ICacheRecord mostRecentlyAuthorized = cacheRecords.get(0);
         mAccessToken = mostRecentlyAuthorized.getAccessToken();
         mTenantId = mostRecentlyAuthorized.getAccount().getRealm();
+        mLocalAccountId = mostRecentlyAuthorized.getAccount().getLocalAccountId();
         mAccount = AccountAdapter.adapt(cacheRecords).get(0);
         mCorrelationId = sanitizeCorrelationId(correlationId);
     }
@@ -63,6 +66,20 @@ public final class AuthenticationResult implements IAuthenticationResult {
     @NonNull
     public String getAccessToken() {
         return mAccessToken.getSecret();
+    }
+
+    /** The issuing environment recorded with this access token, not the home account's issuer. */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    @Nullable
+    public String getAccessTokenEnvironment() {
+        return mAccessToken.getEnvironment();
+    }
+
+    /** The object ID in {@link #getTenantId()}, from the same authorized account record as the token. */
+    @RestrictTo(RestrictTo.Scope.LIBRARY)
+    @Nullable
+    public String getLocalAccountId() {
+        return mLocalAccountId;
     }
 
     @NonNull
