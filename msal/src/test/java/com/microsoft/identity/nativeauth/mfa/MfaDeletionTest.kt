@@ -21,6 +21,7 @@ import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException
 import com.microsoft.identity.nativeauth.mfa.internal.MfaStoredState
 import com.microsoft.identity.nativeauth.mfa.internal.MfaWireRequest
 import com.microsoft.identity.nativeauth.mfa.internal.MfaWireResponse
+import com.microsoft.identity.nativeauth.mfa.internal.MfaXml
 import java.net.URI
 import java.util.Collections
 import java.util.Date
@@ -38,6 +39,24 @@ private const val GRAPH_SCOPE = "https://graph.microsoft.com/UserAuthenticationM
 private const val OTHER_ID = "44444444-4444-4444-8444-444444444444"
 
 class MfaDeletionTest {
+    @Test
+    fun `stored deletion guards reject inconsistent versions and malformed digests`() {
+        val digest = "ab".repeat(32)
+        val guarded = MfaStoredState(version = 2, deletedUpdateRoutes = setOf(digest))
+        val invalidStates = mapOf(
+            "v1 with guards" to guarded.copy(version = 1),
+            "v2 without guards" to guarded.copy(deletedUpdateRoutes = emptySet()),
+            "short digest" to guarded.copy(deletedUpdateRoutes = setOf(digest.dropLast(1))),
+            "long digest" to guarded.copy(deletedUpdateRoutes = setOf(digest + "0")),
+            "uppercase digest" to guarded.copy(deletedUpdateRoutes = setOf(digest.uppercase())),
+            "non-hex among valid digests" to guarded.copy(deletedUpdateRoutes = setOf(digest, "g".repeat(64)))
+        )
+        for ((case, state) in invalidStates) {
+            val failure = runCatching { state.validate() }.exceptionOrNull()
+            assertEquals(case, MfaErrorCode.STORAGE_FAILURE, (failure as? MfaProtocolException)?.code)
+        }
+    }
+
     @Test
     fun `confirmed deletion removes only the selected registration after one authorized Graph DELETE`() = runBlocking {
         for (status in listOf(204, 404)) {
@@ -167,6 +186,40 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `polling skips a registration replaced before its turn`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val first = account("first").copy(dosPreventer = "first",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, account()))))
+        fixture.intercept = { operation, fields ->
+            if (operation == "ActivateNew") manager.handlePushNotification(validation())
+            if (operation == "PhoneAppCheckForAuthentication" && fields.value("dosPreventer") == first.dosPreventer) {
+                manager.registerAuthMethod(registration())
+                fixture.phone(operation, listOf(MfaXml("checkForAuthenticationResult", "101")))
+            } else null
+        }
+        assertTrue(manager.pullPendingNotifications().isEmpty())
+        assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == "PhoneAppCheckForAuthentication" })
+    }
+
+    @Test
+    fun `polling omits a session answered then deleted while checking another registration`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val other = account("other").copy(dosPreventer = "other",
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
+        val session = manager.handlePushNotification(auth()).single()
+        fixture.intercept = { operation, fields ->
+            if (operation == "PhoneAppCheckForAuthentication" && fields.value("dosPreventer") == other.dosPreventer) {
+                assertEquals(MfaDecision.DENIED, manager.respond(session, MfaAction.Deny))
+                manager.deleteAuthMethod(account().id, Provider { token() })
+                fixture.phone(operation, listOf(MfaXml("checkForAuthenticationResult", "101")))
+            } else null
+        }
+        assertTrue(manager.pullPendingNotifications().isEmpty())
+    }
+
+    @Test
     fun `provider errors propagate unchanged through both APIs without a Graph request`() = runBlocking {
         val fixture = MfaTestFixture()
         val store = registeredStore()
@@ -279,12 +332,25 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `registration ids with dots and tildes are deleted as a single Graph path segment`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account("method.1~a")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target)))
+        fixture.manager(store).deleteAuthMethod(target.id, Provider { token() })
+        assertEquals(URI("https://graph.microsoft.com/v1.0/users/${target.objectId}" +
+            "/authentication/microsoftAuthenticatorMethods/method.1~a"),
+            fixture.requests.single { it.method == HttpClient.HttpMethod.DELETE }.endpoint)
+        assertTrue(store.state.accounts.isEmpty())
+    }
+
+    @Test
     fun `unknown or unsafe registrations fail before token acquisition`() = runBlocking {
         val provider = Provider { token() }
         val fixture = MfaTestFixture()
         assertTrue(error { fixture.manager(registeredStore()).deleteAuthMethod("missing", provider) }
             .isRegistrationNotFound())
-        for (unsafe in listOf(account().copy(id = "../me"), account().copy(tenantId = "contoso.example"))) {
+        for (unsafe in listOf(account().copy(id = "../me"), account().copy(id = "."), account().copy(id = ".."),
+            account().copy(tenantId = "contoso.example"))) {
             val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(unsafe)))
             assertTrue(error { fixture.manager(store).deleteAuthMethod(unsafe.id, provider) }.isGeneralError())
         }
@@ -380,6 +446,40 @@ class MfaDeletionTest {
         assertTrue(withTimeout(5_000) { deletion.await() } is MfaSdkException)
         assertEquals(replacement.name, store.state.accounts.single().name)
         assertTrue(fixture.requests.none { it.method == HttpClient.HttpMethod.DELETE })
+    }
+
+    @Test
+    fun `another registration cannot consume the recoverable save during Graph deletion`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account().copy(endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
+        val other = account("other")
+        fixture.fetchedAccount = other
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target, other)))
+        val manager = fixture.manager(store)
+        val provider = Provider { token() }
+        var saves = 0
+        store.beforeSave = {
+            if (++saves == 1) throw MfaProtocolException(MfaErrorCode.STORAGE_FAILURE)
+        }
+        val release = CompletableDeferred<Unit>()
+        fixture.graphDelete = {
+            release.await()
+            MfaWireResponse(204, byteArrayOf())
+        }
+        val deletion = async { error { manager.deleteAuthMethod(target.id, provider) } }
+        try {
+            fixture.await(GRAPH_DELETE)
+            assertEquals("OPERATION_IN_PROGRESS", error { manager.handlePushNotification(auth()) }.errorMessage)
+            assertEquals(0, saves)
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals("STORAGE_FAILURE", deletion.await().errorMessage)
+        manager.deleteAuthMethod(target.id, provider)
+        assertEquals(listOf(other), store.state.accounts)
+        assertEquals(1, provider.requests.size)
+        assertEquals(1, fixture.requests.count { it.method == HttpClient.HttpMethod.DELETE })
+        assertEquals(other.id, manager.handlePushNotification(auth()).single().registrationId)
     }
 
     @Test

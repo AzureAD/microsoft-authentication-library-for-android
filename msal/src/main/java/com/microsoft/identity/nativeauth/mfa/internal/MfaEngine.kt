@@ -351,7 +351,7 @@ internal class MfaEngine(
         val accounts = mutex.withLock { load().accounts }
         val found = accounts.mapNotNull { account ->
             try {
-                discover(account.id)
+                discover(account.id, expectedEnrollmentRevision = account.enrollmentRevision)
             } catch (error: MfaProtocolException) {
                 // A registration deleted or re-enrolled while polling has no sessions; others are still returned.
                 val current = mutex.withLock { load().accounts.any { it.id == account.id &&
@@ -359,16 +359,17 @@ internal class MfaEngine(
                 if (current) throw error else null
             }
         }
-        // Omit sessions invalidated by a deletion or re-enrollment that finished during the poll.
-        return mutex.withLock { found.filter { it !in invalidatedSessions } }.distinctBy { it.guid }
+        // A session may have been answered, deleted or replaced while polling another registration.
+        return mutex.withLock { found.filter { sessions[it.guid]?.publicValue === it } }.distinctBy { it.guid }
     }
 
     private suspend fun discover(
-        accountId: String, guid: String = "", pushEndpoint: URI? = null
+        accountId: String, guid: String = "", pushEndpoint: URI? = null, expectedEnrollmentRevision: Long? = null
     ): MfaAuthSession? {
         // Start each refresh with the latest registration, before discovery reveals the GUID.
         val (account, revision) = mutex.withLock {
             val account = load().accounts.singleOrNull { it.id == accountId } ?: return null
+            if (expectedEnrollmentRevision != null && account.enrollmentRevision != expectedEnrollmentRevision) return null
             account to ++refreshSequence
         }
         val response = client.phoneApp("PhoneAppCheckForAuthentication",
@@ -417,9 +418,11 @@ internal class MfaEngine(
             return accept(response, guid, id, expected, revision, pinned, target)
         } catch (error: MfaProtocolException) {
             // Any received response that fails validation, including its GUID, rejects the requested
-            // request; an untrusted response GUID is used only for discovery. Transport failures carry no verdict.
+            // request; an untrusted response GUID is used only for discovery. Transport failures
+            // and local write conflicts carry no verdict.
             val rejected = guid.ifEmpty { id }
-            if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE) {
+            if (rejected.isNotEmpty() && error.code != MfaErrorCode.TRANSPORT_FAILURE &&
+                error.code != MfaErrorCode.OPERATION_IN_PROGRESS) {
                 withContext(NonCancellable) {
                     mutex.withLock {
                         val current = snapshot?.accounts?.singleOrNull { it.id == expected.id }
@@ -690,6 +693,9 @@ internal class MfaEngine(
     private suspend fun commit(next: MfaStoredState) = withContext(NonCancellable) {
         requireMfa(!storageFailed && cleanupToRetry == null, MfaErrorCode.STORAGE_FAILURE)
         if (next == snapshot) return@withContext
+        // All registrations share one file. An uncertain write would prevent even confirmed
+        // deletion cleanup from being saved or retried.
+        requireMfa(submittedDeletion == null, MfaErrorCode.OPERATION_IN_PROGRESS)
         next.validate()
         try {
             store.save(next)
