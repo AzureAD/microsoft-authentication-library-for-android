@@ -11,6 +11,7 @@ import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationResult
 import com.microsoft.identity.nativeauth.mfa.MfaSdkException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collect
@@ -32,8 +33,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     internal var embeddedPageOpen = false
     internal val accounts = app.accounts
     internal fun wasTapped(session: MfaAuthSession) = app.tappedGuid == session.guid
-    private val mutableBusy = app.operationBusy
-    internal val busy: StateFlow<Boolean> = mutableBusy
+    internal val operations = app.operations
 
     init {
         viewModelScope.launch {
@@ -55,13 +55,13 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal val selection: StateFlow<Enrollment?> = app.selection
 
-    internal fun canChooseAccount() = !busy.value && handoff.requests.canPrepare() &&
+    internal fun canChooseAccount() = operations.canChangeAccount && handoff.requests.canPrepare() &&
         portalHandoff.state.value.phase !in setOf(MfaHandoffPhase.AWAITING_CONFIRMATION, MfaHandoffPhase.SUBMITTING)
 
     internal fun signIn(browser: BrowserSignIn) {
         if (!canChooseAccount()) return
-        app.selection.value = null
-        operation {
+        operations.browser {
+            app.selection.value = null
             app.report("Choose the work or school account to enroll.")
             try {
                 app.selection.value = browser.enrollment()
@@ -78,7 +78,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun delete(method: MfaRegistrationResult?, browser: BrowserSignIn) {
         if (method == null || accounts.value?.contains(method) != true || !canChooseAccount()) return
-        operation {
+        operations.browser {
             app.report("Authorize deletion as the account shown on the method.")
             try {
                 deleteConfirmed(method.registrationId, accounts.value.orEmpty().map { it.registrationId },
@@ -99,7 +99,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun pushRegistrationReady(): Boolean =
-        !busy.value && environment.setup.value.ready && selection.value != null
+        operations.canChangeAccount && environment.setup.value.ready && selection.value != null
 
     internal fun registrationReady(): Boolean = pushRegistrationReady() &&
         portalHandoff.state.value.phase !in setOf(
@@ -133,7 +133,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
             app.report("REGISTRATION_NOT_READY_OR_PAGE_ACTIVE")
             return
         }
-        operation { enroll(input) }
+        operations.enrollment { enroll(input) }
     }
 
     private suspend fun enroll(input: MfaRegistrationParameters, requestId: String? = null) {
@@ -156,7 +156,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
             app.report("REGISTRATION_NOT_READY_OR_PAGE_ACTIVE")
             return
         }
-        operation {
+        operations.enrollment {
             mutablePageToOpen.value = handoff.prepare(input, source)
             app.report("CONTROLLED_PAGE_READY")
         }
@@ -180,7 +180,7 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
             app.report("PAGE_REQUEST_INVALID_EXPIRED_OR_ALREADY_USED")
             return
         }
-        operation { enroll(input, id) }
+        operations.enrollment { enroll(input, id) }
     }
 
     internal fun pageUnavailable(id: String) {
@@ -192,14 +192,14 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
 
     internal fun reportInvalidPage() = app.report("PAGE_REQUEST_INVALID_EXPIRED_OR_ALREADY_USED")
 
-    internal fun refresh() = operation {
+    internal fun refresh() = operations.request {
         app.readAccounts()
         app.pullSessions()
         app.report("PULL_COMPLETE")
     }
 
-    internal fun decide(session: MfaAuthSession, approve: Boolean, number: String) = operation {
-        if (sessions.value.none { it === session }) return@operation
+    internal fun decide(session: MfaAuthSession, approve: Boolean, number: String) = operations.request {
+        if (sessions.value.none { it === session }) return@request
         try {
             val action = if (approve) MfaAction.Approve(number.takeIf { session.requiresNumberMatching })
                 else MfaAction.Deny
@@ -217,20 +217,44 @@ class MfaSampleViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     internal fun retrySetup() = app.retrySetup()
+}
 
-    private fun operation(block: suspend () -> Unit) {
-        if (mutableBusy.value) return
-        mutableBusy.value = true
+/** Process-wide foreground operations, started and completed on the main thread. */
+internal class SampleOperations(
+    private val scope: CoroutineScope,
+    private val reportFailure: (Exception) -> Unit
+) {
+    private val mutableBrowserBusy = MutableStateFlow(false)
+    private val mutableRequestBusy = MutableStateFlow(false)
+    val browserBusy: StateFlow<Boolean> = mutableBrowserBusy
+    val requestBusy: StateFlow<Boolean> = mutableRequestBusy
+    val canChangeAccount get() = !browserBusy.value && !requestBusy.value
+
+    fun browser(block: suspend () -> Unit) {
+        if (canChangeAccount) operation(mutableBrowserBusy, block)
+    }
+
+    fun enrollment(block: suspend () -> Unit) {
+        if (canChangeAccount) operation(mutableRequestBusy, block)
+    }
+
+    // The browser may itself be waiting for this device to answer a challenge.
+    fun request(block: suspend () -> Unit) {
+        if (!requestBusy.value) operation(mutableRequestBusy, block)
+    }
+
+    private fun operation(busy: MutableStateFlow<Boolean>, block: suspend () -> Unit) {
+        busy.value = true
         // Enrollment survives Activity/ViewModel destruction. Process loss is not replayed.
-        app.operationScope.launch {
+        scope.launch {
             try {
                 block()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                app.reportFailure(error)
+                reportFailure(error)
             } finally {
-                mutableBusy.value = false
+                busy.value = false
             }
         }
     }

@@ -170,7 +170,8 @@ class MainActivity : AppCompatActivity() {
                 launch { model.sessions.collect { renderSessions(it) } }
                 launch { model.delivery.collect { binding.deliveryStatus.text = getString(R.string.delivery_status, it) } }
                 launch { model.tap.collect { binding.tapStatus.text = getString(R.string.tap_status, it) } }
-                launch { model.busy.collect { updateButtons() } }
+                launch { model.operations.requestBusy.collect { updateButtons() } }
+                launch { model.operations.browserBusy.collect { updateButtons() } }
                 launch {
                     model.pageToOpen.collect { location ->
                         if (location != null) {
@@ -200,7 +201,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateButtons() {
-        val available = !model.busy.value
+        val available = !model.operations.requestBusy.value
         binding.signIn.isEnabled = model.canChooseAccount() && BuildConfig.MSAL_CONFIGURED &&
             BuildConfig.CUSTOMER_APP_ID.isNotEmpty()
         deleteButtons.forEach { it.isEnabled = model.canChooseAccount() && BuildConfig.MSAL_CONFIGURED }
@@ -216,7 +217,7 @@ class MainActivity : AppCompatActivity() {
             model.portalRegistrationReady()
         binding.showPortalStatus.isEnabled = model.portalHandoff.state.value.requestId != null
         binding.refresh.isEnabled = available
-        binding.retrySetup.isEnabled = available && model.environment.setup.value in setOf(
+        binding.retrySetup.isEnabled = model.operations.canChangeAccount && model.environment.setup.value in setOf(
             SampleSetup.FIREBASE_SETUP_REQUIRED, SampleSetup.TOKEN_ACQUISITION_FAILED,
             SampleSetup.UPDATE_COMPLETE, SampleSetup.CHANGED_TOKEN_UPDATE_COMPLETE, SampleSetup.REENROLLMENT_REQUIRED)
         decisionButtons.forEach { it.isEnabled = available }

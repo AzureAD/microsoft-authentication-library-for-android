@@ -21,7 +21,7 @@ class MfaSampleApplication : Application() {
     private val applicationJob = SupervisorJob()
     private val callbackScope = CoroutineScope(applicationJob + Dispatchers.Main.immediate)
     internal val operationScope = CoroutineScope(applicationJob + Dispatchers.Main.immediate)
-    internal val operationBusy = MutableStateFlow(false)
+    internal val operations = SampleOperations(operationScope, ::reportFailure)
     internal val selection = MutableStateFlow<Enrollment?>(null)
     internal lateinit var handoff: LiveSetupHandoff
         private set

@@ -5,7 +5,9 @@ package com.microsoft.identity.mfa.sample
 import com.microsoft.identity.client.tokenprovider.TokenProviderParameters
 import com.microsoft.identity.client.tokenprovider.TokenProviderResult
 import com.microsoft.identity.nativeauth.mfa.MfaExpectedAccount
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.Date
@@ -16,6 +18,46 @@ internal val alice = MfaExpectedAccount("22222222-2222-2222-2222-222222222222",
 internal val enrollment = Enrollment(CUSTOMER, alice)
 
 class AccountActionsTest {
+    @Test fun `browser can receive refresh then decision without allowing another account operation`() = runBlocking {
+        val operations = SampleOperations(this) { throw it }
+        val browser = CompletableDeferred<Unit>()
+        val calls = mutableListOf<String>()
+        operations.browser { browser.await() }
+        operations.request { calls.add("refresh") }
+        operations.request { fail("duplicate refresh") }
+        yield()
+        assertEquals(listOf("refresh"), calls)
+        assertFalse(operations.canChangeAccount)
+        operations.browser { fail("duplicate browser") }
+        operations.enrollment { fail("enrollment during authorization") }
+        operations.request { calls.add("decision") }
+        operations.request { fail("duplicate decision") }
+        yield()
+        assertEquals(listOf("refresh", "decision"), calls)
+        browser.complete(Unit)
+        yield()
+        assertTrue(operations.canChangeAccount)
+    }
+
+    @Test fun `browser cancellation does not release an ongoing request`() = runBlocking {
+        val operations = SampleOperations(this) { throw it }
+        val browser = CompletableDeferred<Unit>()
+        val decision = CompletableDeferred<Unit>()
+        operations.browser { browser.await() }
+        operations.request { decision.await() }
+        yield()
+        browser.cancel()
+        yield()
+        assertFalse(operations.canChangeAccount)
+        assertTrue(operations.requestBusy.value)
+        decision.complete(Unit)
+        yield()
+        assertTrue(operations.canChangeAccount)
+        operations.enrollment { }
+        operations.browser { fail("authorization during enrollment") }
+        operations.request { fail("request during enrollment") }
+    }
+
     private val request = TokenProviderParameters("https://login.microsoftonline.com/${alice.tenantId}",
         listOf("https://graph.microsoft.com/UserAuthenticationMethod.ReadWrite"),
         """{"access_token":{"amr":{"essential":true,"values":["ngcmfa"]}}}""",
