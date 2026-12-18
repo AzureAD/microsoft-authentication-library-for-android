@@ -5,6 +5,10 @@
 package com.microsoft.identity.nativeauth.mfa
 
 import com.google.gson.Gson
+import com.microsoft.identity.client.tokenprovider.TokenProvider
+import com.microsoft.identity.client.tokenprovider.TokenProviderResult
+import com.microsoft.identity.common.java.net.HttpClient
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.HOST
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.NEW_TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.account
@@ -21,6 +25,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Date
 import java.util.UUID
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -152,7 +157,85 @@ class MfaDurableFileTest {
         assertGeneral { manager.registeredAuthMethods() }
     }
 
+    @Test
+    fun `deleted uncertain update rejects late validation after restart without blocking distinguishable accounts`() = runBlocking {
+        for (legacy in listOf(false, true)) {
+            val name = "blocked-update-$legacy"
+            val target = account().copy(endpoint = "https://moved.$HOST/pad",
+                tokenUpdateEndpoint = if (legacy) null else account().endpoint)
+            // With a legacy guard even another host in the same tenant is ambiguous.
+            val ambiguous = account("ambiguous").copy(endpoint = if (legacy) target.endpoint else account().endpoint)
+            val distinct = account("distinct").copy(tenantId = if (legacy) "other-tenant" else target.tenantId,
+                endpoint = target.endpoint)
+            val store = fileStore(name, JvmFiles())
+            store.save(MfaStoredState(token = TOKEN, accounts = listOf(target, ambiguous, distinct),
+                blockedTokenUpdates = setOf(target.id)))
+            val fixture = MfaTestFixture()
+            val provider = TokenProvider.from { _, callback -> callback.onSuccess(deletionToken()); null }
+            fixture.manager(store).deleteAuthMethod(target.id, provider)
+
+            val restarted = fixture.manager(fileStore(name, JvmFiles()))
+            fixture.fetchedAccount = distinct
+            val update = async { runCatching { restarted.updatePushRegistration(NEW_TOKEN) } }
+            val start = "phoneAppStartDeviceTokenChangeV2Request"
+            fixture.await(start)
+            assertGeneral { restarted.handlePushNotification(validation(true)) }
+            restarted.handlePushNotification(validation(true) + mapOf("tenantId" to distinct.tenantId,
+                "url" to distinct.endpoint))
+            assertTrue(withTimeout(5_000) { update.await() }.exceptionOrNull() is MfaSdkException)
+            val saved = fileStore(name, JvmFiles()).load()
+            assertEquals(mapOf(ambiguous.id to TOKEN, distinct.id to NEW_TOKEN), saved.accounts.associate { it.id to it.token })
+            assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == start })
+            assertEquals(1, fixture.requests.count { it.headers["x-ms-mac-action"] == "phoneAppCompleteDeviceTokenChangeV2Request" })
+        }
+    }
+
     private fun fileStore(name: String, files: JvmFiles) = FileStore(MfaDurableFile(File(directory, name), files))
+
+    private fun deletionToken() = TokenProviderResult("test-token", Date(System.currentTimeMillis() + 60_000),
+        listOf("UserAuthenticationMethod.ReadWrite"), account().tenantId, account().objectId,
+        "Bearer", "login.microsoftonline.com")
+
+    @Test
+    fun `confirmed deletion retries the exact local save before or after rename without another token or DELETE`() = runBlocking {
+        for (stage in Stage.values()) {
+            val files = JvmFiles()
+            val name = "delete-${stage.name}"
+            val store = fileStore(name, files)
+            val target = account()
+            val other = account("survivor").copy(endpoint = "https://other.phonefactor.net/pad")
+            store.save(MfaStoredState(token = TOKEN, accounts = listOf(target, other)))
+            val fixture = MfaTestFixture()
+            val manager = fixture.manager(store)
+            val held = manager.handlePushNotification(auth()).single()
+            var acquisitions = 0
+            val provider = TokenProvider.from { _, callback ->
+                acquisitions++
+                callback.onSuccess(deletionToken())
+                null
+            }
+            files.failStage = stage
+            files.failWrite = files.writes + 1
+            assertGeneral { manager.deleteAuthMethod(target.id, provider) }
+            assertGeneral { manager.registeredAuthMethods() }
+            val differentSnapshot = MfaStoredState(token = TOKEN, accounts = listOf(other))
+            assertTrue(runCatching { store.saveConfirmedDeletion(differentSnapshot) }.exceptionOrNull() is IOException)
+            assertTrue((runCatching { manager.respond(held, MfaAction.Deny) }.exceptionOrNull() as MfaSdkException)
+                .isInvalidChallenge())
+            assertGeneral { manager.deleteAuthMethod(other.id, provider) }
+            files.failWrite = files.writes + 1
+            assertGeneral { manager.deleteAuthMethod(target.id, provider) }
+            files.failStage = null
+            manager.deleteAuthMethod(target.id, provider)
+            assertEquals(1, acquisitions)
+            assertEquals(1, fixture.requests.count { it.method == HttpClient.HttpMethod.DELETE })
+            assertEquals(listOf(other.id), manager.registeredAuthMethods().map { it.registrationId })
+            val reloaded = fileStore(name, JvmFiles()).load()
+            assertEquals(listOf(other), reloaded.accounts)
+            assertTrue(reloaded.routes.isEmpty())
+            assertEquals(TOKEN, reloaded.token)
+        }
+    }
 
     private suspend fun assertGeneral(block: suspend () -> Any?) {
         val failure = runCatching { block() }.exceptionOrNull()
@@ -170,6 +253,9 @@ class MfaDurableFileTest {
         } ?: MfaStoredState()
         override suspend fun save(state: MfaStoredState) {
             file.write(gson.toJson(state).toByteArray(Charsets.UTF_8))
+        }
+        override suspend fun saveConfirmedDeletion(state: MfaStoredState) {
+            file.write(gson.toJson(state).toByteArray(Charsets.UTF_8), state)
         }
     }
 

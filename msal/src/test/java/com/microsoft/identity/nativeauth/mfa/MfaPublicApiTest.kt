@@ -6,6 +6,9 @@
 package com.microsoft.identity.nativeauth.mfa
 
 import android.content.Context
+import com.microsoft.identity.client.tokenprovider.TokenProvider
+import com.microsoft.identity.client.tokenprovider.TokenProviderParameters
+import com.microsoft.identity.client.tokenprovider.TokenProviderResult
 import java.util.UUID
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
@@ -208,7 +211,13 @@ class MfaPublicApiTest {
             "pullPendingNotifications" to { manager.pullPendingNotifications() },
             "respond number matching" to { manager.respond(session, MfaAction.Approve("42")) },
             "respond ordinary approval" to { manager.respond(session, MfaAction.Approve(null)) },
-            "respond denial" to { manager.respond(session, MfaAction.Deny) }
+            "respond denial" to { manager.respond(session, MfaAction.Deny) },
+            "deleteAuthMethod" to {
+                manager.deleteAuthMethod("registration-id", object : TokenProvider {
+                    override suspend fun getAccessToken(parameters: TokenProviderParameters): TokenProviderResult =
+                        error("A missing registration must not acquire a token.")
+                })
+            }
         )
     }
 }

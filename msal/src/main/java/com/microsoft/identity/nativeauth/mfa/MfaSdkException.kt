@@ -11,7 +11,8 @@ package com.microsoft.identity.nativeauth.mfa
  * rollback. Coroutine cancellation propagates separately and unchanged.
  *
  * SDK errors never embed raw underlying errors, responses, claims, notification payloads or credentials.
- *
+ * Token-provider errors are not SDK errors: they propagate unchanged without SDK wrapping,
+ * classification or logging, and the host handles them around the consuming call.
  *
  * Warning: This API is experimental. It may be changed in the future without notice.
  * Do not use in production applications.
@@ -55,15 +56,14 @@ class MfaSdkException private constructor(
      * The SDK detected that a successful token-provider result belongs to a different account.
      * Ask the user to sign in with the account for the requested registration. Provider failures
      * and internal account-association failures do not qualify.
-     * Not returned yet: no current operation accepts a token provider. It completes the six
-     * classifiers shared with iOS for future token-provider operations.
      */
     fun isUserSignedInWithMismatchedAccount(): Boolean = type == MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT
 
     /**
      * No supported application recovery is established. End the operation and record safe diagnostics.
      * Includes protocol, storage, configuration, busy/partial-write and uncertain-outcome failures,
-     * unclassified service errors and internal notification/account-association failures.
+     * unclassified service errors, internal notification/account-association failures and invalid
+     * returned token-provider data, but not provider-thrown errors.
      * Do not automatically retry; this classification does not establish permanent failure.
      */
     fun isGeneralError(): Boolean = type == MfaErrorType.GENERAL_ERROR

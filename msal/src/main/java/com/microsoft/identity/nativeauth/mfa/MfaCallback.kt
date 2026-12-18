@@ -10,7 +10,7 @@ package com.microsoft.identity.nativeauth.mfa
  * initiating stack. No specific worker thread or ordering across operations is promised. Move UI
  * updates to the main thread. Process termination and fatal runtime errors are outside this guarantee.
  *
- * SDK failures use [MfaSdkException].
+ * SDK failures use [MfaSdkException]; token-provider failures retain their original exception object.
  * Cancellation through [MfaOperation.cancel] reports a [java.util.concurrent.CancellationException]
  * when the operation cooperates by throwing it. A returned success or non-cancellation failure,
  * including a cleanup failure, is not replaced by a cancellation request.

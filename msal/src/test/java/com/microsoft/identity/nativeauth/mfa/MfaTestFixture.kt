@@ -4,6 +4,7 @@
 
 package com.microsoft.identity.nativeauth.mfa
 
+import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.*
 import java.util.Collections
 import kotlinx.coroutines.channels.Channel
@@ -35,6 +36,7 @@ internal class MfaTestFixture : MfaTransport {
     var completionAccountResult = "Success"
     var responseVersion: String? = "1.6"
     var responseFields: (String, List<MfaXml>) -> List<MfaXml> = { _, fields -> fields }
+    var graphDelete: suspend (MfaWireRequest) -> MfaWireResponse = { MfaWireResponse(204, byteArrayOf()) }
 
     fun manager(store: MfaStore = MemoryMfaStore(), timeout: Long = 5_000): MfaSdkManager =
         MfaSdkManager.create(MfaEngine(store,
@@ -46,6 +48,10 @@ internal class MfaTestFixture : MfaTransport {
 
     override suspend fun send(request: MfaWireRequest): MfaWireResponse {
         requests.add(request)
+        if (request.method == HttpClient.HttpMethod.DELETE) {
+            operations.send(GRAPH_DELETE)
+            return graphDelete(request)
+        }
         assertEquals(PACKAGE, request.headers["AppName"])
         val xml = MfaXml.parse(request.body)
         val soap = "SOAPAction" in request.headers
@@ -172,6 +178,7 @@ internal class MfaTestFixture : MfaTransport {
         const val TOKEN = "synthetic-original-token"
         const val NEW_TOKEN = "synthetic-replacement-token"
         const val GUID = "11111111-1111-4111-8111-111111111111"
+        const val GRAPH_DELETE = "GraphDelete"
         fun account(id: String = "method-1") = MfaStoredState.Account(
             id, "Example account", "user@example.invalid", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
             "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",

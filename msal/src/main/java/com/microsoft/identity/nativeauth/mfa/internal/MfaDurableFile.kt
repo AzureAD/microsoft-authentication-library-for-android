@@ -60,8 +60,8 @@ internal object AndroidMfaFileOperations : MfaFileOperations {
 
 /**
  * Same-directory atomic replacement with checked data, close, rename and directory durability.
- * The owning engine serializes access. Failed commits disable this instance: rename may already
- * have advanced the destination. Unsupported directory sync is a failure, never best-effort success.
+ * The owning engine serializes access. After a failed commit the only safe retry is an explicitly
+ * identified, identical logical snapshot: rename may already have advanced the destination.
  */
 internal class MfaDurableFile(
     private val base: File,
@@ -69,6 +69,7 @@ internal class MfaDurableFile(
 ) {
     private val staging = File(base.path + ".new")
     private var failed = false
+    private var retrySnapshot: MfaStoredState? = null
 
     fun read(limit: Int): ByteArray? {
         checkState()
@@ -86,8 +87,8 @@ internal class MfaDurableFile(
         }
     }
 
-    fun write(bytes: ByteArray) {
-        checkState()
+    fun write(bytes: ByteArray, confirmedDeletion: MfaStoredState? = null) {
+        checkState(confirmedDeletion)
         try {
             files.openForWrite(staging).use {
                 it.write(bytes)
@@ -95,14 +96,19 @@ internal class MfaDurableFile(
             }
             files.replace(staging, base)
             files.syncDirectory(checkNotNull(base.parentFile))
+            failed = false
+            retrySnapshot = null
         } catch (error: Exception) {
             failed = true
+            retrySnapshot = confirmedDeletion
             throw error
         }
     }
 
-    private fun checkState() {
-        if (failed) throw IOException("MFA storage commit outcome is uncertain.")
+    private fun checkState(confirmedDeletion: MfaStoredState? = null) {
+        if (failed && (confirmedDeletion == null || retrySnapshot !== confirmedDeletion)) {
+            throw IOException("MFA storage commit outcome is uncertain.")
+        }
         // A legacy AtomicFile backup cannot prove which replay guards reached durable storage.
         // Never restore an older snapshot over possibly committed security state.
         if (files.exists(File(base.path + ".bak"))) {

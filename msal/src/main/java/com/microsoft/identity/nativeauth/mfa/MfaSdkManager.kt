@@ -8,6 +8,7 @@ import android.app.Application
 import android.content.Context
 import android.os.Build
 import android.os.Process
+import com.microsoft.identity.client.tokenprovider.TokenProvider
 import com.microsoft.identity.nativeauth.mfa.internal.EncryptedMfaStore
 import com.microsoft.identity.nativeauth.mfa.internal.MfaEngine
 import com.microsoft.identity.nativeauth.mfa.internal.MfaErrorCode
@@ -20,13 +21,14 @@ import com.microsoft.identity.nativeauth.mfa.internal.requireMfa
  * Registers MFA accounts and responds to sign-in requests using the hosting app's push delivery.
  *
  * Uses encrypted, application-private storage and trusted commercial-cloud service endpoints.
- * The host owns FCM registration, notification delivery and user interaction. A validation-only
- * service response is not a successful workflow. No Graph deletion or token acquisition is provided.
- * A failed storage commit disables further stateful work on this manager for the process lifetime:
- * the on-disk state may have advanced, and continuing from a cached snapshot is unsafe.
+ * The host owns FCM registration, notification delivery, user interaction and, for deletion,
+ * token acquisition. A validation-only service response is not a successful workflow.
+ * A failed storage commit disables further stateful work: the on-disk state may have advanced.
+ * The only exception is retrying the exact local cleanup for a confirmed [deleteAuthMethod].
  *
  * SDK-originated errors use the same six classifiers across operations. Cancellation remains
  * separate; neither failure nor cancellation implies rollback or permission to replay a mutation.
+ * Token-provider errors are host-owned and propagate unchanged.
  * Run all MFA operations in the application's manifest-declared default process. If a push
  * service runs in another process, forward the notification or token to the default process
  * instead of calling this SDK there. A non-owner or unidentified process gets a general
@@ -168,6 +170,46 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
         mfaOperation { engine.respond(session, action) }
 
     /**
+     * Deletes a registered authentication method through Microsoft Graph, then removes it locally.
+     *
+     * Supports commercial-cloud registrations. Asks [tokenProvider] for a delegated token for the
+     * registration's tenant authority with the Graph UserAuthenticationMethod.ReadWrite scope and
+     * essential ngcmfa claims; Graph enforces recent strong authentication. If acquisition throws,
+     * that exact error propagates without wrapping, classification or logging, and no request is sent.
+     * The returned tenant and object must match the registration; a mismatch reports
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]. A missing or non-commercial authority
+     * host or an unusable, expired, non-Bearer or insufficiently scoped token is a general error.
+     * The access token is not decoded or stored.
+     *
+     * Only HTTP 204 or 404 removes the local registration and invalidates its sessions. Other
+     * responses throw and retain local data, without automatic retry or local-only removal. A
+     * transport failure or timeout leaves the remote outcome unknown; a later call can reconcile an
+     * already-deleted method through 404. Once the request is sent, cancellation waits for the
+     * bounded response and local cleanup. If saving fails, retry the same ID on this manager to
+     * finish only that save, without acquiring another token or contacting Graph. Other stateful
+     * work cannot proceed until that snapshot is durable. After restart, a still-listed method
+     * can be reconciled through Graph.
+     * Other registrations, the push token, replay protection and the host's sign-in state are unchanged.
+     * If a deleted registration had an uncertain push-token update, updates that could receive
+     * its late validation push remain blocked, even after restart.
+     *
+     * Retrieval and decisions remain available while the provider acquires a token. A decision in
+     * flight for the registration prevents deletion; once deletion is sent, decisions for it,
+     * enrollment, push-token updates and another deletion fail until it finishes. Operations on
+     * any registration that need to write the shared store also fail with OPERATION_IN_PROGRESS
+     * during this interval and can be retried afterward.
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     * @param registrationId Identifier returned by enrollment or [registeredAuthMethods].
+     * @param tokenProvider Host provider, such as browser-based MSAL mapped with
+     * [com.microsoft.identity.client.tokenprovider.TokenProviderResult.from].
+     * @throws MfaSdkException If the registration, token, Graph response or persistence is invalid.
+     */
+    suspend fun deleteAuthMethod(registrationId: String, tokenProvider: TokenProvider): Unit =
+        mfaOperation { engine.deleteAuthMethod(registrationId, tokenProvider) }
+
+    /**
      * Java variant of [updatePushRegistration]; completion follows [MfaCallback]'s background contract.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
@@ -227,6 +269,19 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
         action: MfaAction,
         callback: MfaCallback<MfaDecision>
     ): MfaOperation = launchMfaOperation(callback) { respond(session, action) }
+
+    /**
+     * Java variant of [deleteAuthMethod]; delegates to the same suspend operation. Adapt a Java
+     * provider with [TokenProvider.from].
+     *
+     * Warning: This API is experimental. It may be changed in the future without notice.
+     * Do not use in production applications.
+     */
+    fun deleteAuthMethod(
+        registrationId: String,
+        tokenProvider: TokenProvider,
+        callback: MfaCallback<Void?>
+    ): MfaOperation = launchMfaOperation(callback) { deleteAuthMethod(registrationId, tokenProvider); null }
 
     /** Factory for the hosting application's manager. */
     companion object {

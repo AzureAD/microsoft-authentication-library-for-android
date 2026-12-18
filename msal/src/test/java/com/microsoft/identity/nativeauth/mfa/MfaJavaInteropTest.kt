@@ -20,9 +20,10 @@ class MfaJavaInteropTest {
     val temporaryFolder = TemporaryFolder()
 
     @Test
-    fun `Java consumer invokes all six APIs without Continuation or Kotlin Unit`() {
+    fun `Java consumer invokes all seven APIs without Continuation or Kotlin Unit`() {
         val source = temporaryFolder.newFile("JavaMfaConsumer.java")
         source.writeText("""
+                import com.microsoft.identity.client.tokenprovider.*;
                 import com.microsoft.identity.nativeauth.mfa.*;
                 import java.util.*;
                 import java.util.concurrent.*;
@@ -51,7 +52,7 @@ class MfaJavaInteropTest {
 
                     public static void exercise(MfaSdkManager manager, MfaAuthSession session) throws Exception {
                         Thread caller = Thread.currentThread();
-                        CountDownLatch completed = new CountDownLatch(6);
+                        CountDownLatch completed = new CountDownLatch(7);
                         AtomicReference<Throwable> failure = new AtomicReference<>();
                         AtomicInteger calls = new AtomicInteger();
                         MfaCallback<Void> noResult = callback(caller, completed, failure, calls);
@@ -67,10 +68,13 @@ class MfaJavaInteropTest {
                         manager.pullPendingNotifications(sessions);
                         manager.respond(session, new MfaAction.Approve(),
                             callback(caller, completed, failure, calls));
+                        manager.deleteAuthMethod("registration", TokenProvider.from((parameters, completion) -> {
+                            throw new AssertionError("A missing registration must not acquire a token");
+                        }), noResult);
                         if (!completed.await(5, TimeUnit.SECONDS)) throw new AssertionError("Missing callback");
                         operation.cancel();
                         if (failure.get() != null) throw new AssertionError(failure.get());
-                        if (calls.get() != 6) throw new AssertionError("Duplicate completion");
+                        if (calls.get() != 7) throw new AssertionError("Duplicate completion");
                     }
                 }
             """.trimIndent())
