@@ -102,6 +102,8 @@ class MfaTransportTest {
             val endpoint = MfaEndpointPolicy.authenticatorMethod(MfaTestFixture.account().objectId, "method-1")
             val responses = listOf(
                 MockResponse().setResponseCode(204) to null,
+                // Advertise a body but keep the connection open without sending it.
+                MockResponse().setResponseCode(404).setHeader("Content-Length", "1") to null,
                 MockResponse().setResponseCode(404).setBody(Buffer().write(ByteArray(MfaXml.LIMIT + 1) { -1 })) to null,
                 MockResponse().setResponseCode(307).setHeader("Location", "/redirected") to MfaErrorCode.SERVICE_REJECTED,
                 MockResponse().setResponseCode(503).setHeader("Retry-After", "0") to MfaErrorCode.SERVICE_REJECTED,
