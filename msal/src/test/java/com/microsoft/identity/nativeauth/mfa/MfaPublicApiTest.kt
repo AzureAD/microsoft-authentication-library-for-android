@@ -65,14 +65,14 @@ class MfaPublicApiTest {
 
     @Test
     fun `public value models compare every field and retain value hashing`() {
-        val identity = MfaExpectedAccount("tenant", "object")
+        val identity = MfaExpectedAccount("tenant", "object", "user")
         val cases = listOf(
             listOf(
                 MfaRegistrationParameters.QrCode("text", "app", identity),
                 MfaRegistrationParameters.QrCode("text", "app", identity),
                 MfaRegistrationParameters.QrCode("other", "app", identity),
                 MfaRegistrationParameters.QrCode("text", "other", identity),
-                MfaRegistrationParameters.QrCode("text", "app", MfaExpectedAccount("tenant", "other"))
+                MfaRegistrationParameters.QrCode("text", "app", MfaExpectedAccount("tenant", "other", "user"))
             ),
             listOf(
                 MfaRegistrationParameters.Activation("code", "url", "app", identity),
@@ -80,15 +80,14 @@ class MfaPublicApiTest {
                 MfaRegistrationParameters.Activation("other", "url", "app", identity),
                 MfaRegistrationParameters.Activation("code", "other", "app", identity),
                 MfaRegistrationParameters.Activation("code", "url", "other", identity),
-                MfaRegistrationParameters.Activation("code", "url", "app", MfaExpectedAccount("tenant", "object", "user"))
+                MfaRegistrationParameters.Activation("code", "url", "app", MfaExpectedAccount("tenant", "object", "other"))
             ),
             listOf(
                 MfaExpectedAccount("tenant", "object", "user"),
                 MfaExpectedAccount("tenant", "object", "user"),
                 MfaExpectedAccount("other", "object", "user"),
                 MfaExpectedAccount("tenant", "other", "user"),
-                MfaExpectedAccount("tenant", "object", "other"),
-                MfaExpectedAccount("tenant", "object")
+                MfaExpectedAccount("tenant", "object", "other")
             ),
             listOf(
                 MfaRegistrationResult("registration", "Account", "user"),
@@ -215,12 +214,13 @@ class MfaPublicApiTest {
         return listOf(
             "updatePushRegistration" to { manager.updatePushRegistration("opaque-fcm-token") },
             "registerAuthMethod QR" to {
-                manager.registerAuthMethod(MfaRegistrationParameters.QrCode("activation-input", "customer-app", MfaExpectedAccount("tenant", "object")))
+                manager.registerAuthMethod(MfaRegistrationParameters.QrCode("activation-input", "customer-app",
+                    MfaExpectedAccount("tenant", "object", "user")))
             },
             "registerAuthMethod manual" to {
                 manager.registerAuthMethod(
                     MfaRegistrationParameters.Activation("activation-code", "https://example.invalid", "customer-app",
-                        MfaExpectedAccount("tenant", "object"))
+                        MfaExpectedAccount("tenant", "object", "user"))
                 )
             },
             "registeredAuthMethods" to { manager.registeredAuthMethods() },

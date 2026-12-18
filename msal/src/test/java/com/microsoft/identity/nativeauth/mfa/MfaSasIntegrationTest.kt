@@ -294,7 +294,7 @@ class MfaSasIntegrationTest {
             val store = MemoryMfaStore(MfaStoredState(token = TOKEN))
             val manager = fixture.manager(store)
             fixture.intercept = { op, _ ->
-                if (op == "ActivateNew") manager.handlePushNotification(validation())
+                if (op == "ActivateNew") manager.handlePushNotification(validation() - "tenantId")
                 null
             }
             val failure = error { manager.registerAuthMethod(MfaRegistrationParameters.Activation(
@@ -306,19 +306,17 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `expected account matches case-insensitively and its username is optional`() = runBlocking {
+    fun `expected account matches case-insensitively`() = runBlocking {
         val a = account()
-        for (expected in listOf(MfaExpectedAccount(a.tenantId.uppercase(), a.objectId.uppercase(),
-            a.username.uppercase()), MfaExpectedAccount(a.tenantId, a.objectId))) {
-            val fixture = MfaTestFixture()
-            val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN)))
-            fixture.intercept = { op, _ ->
-                if (op == "ActivateNew") manager.handlePushNotification(validation())
-                null
-            }
-            assertEquals(a.id, manager.registerAuthMethod(MfaRegistrationParameters.Activation(
-                "synthetic-code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)).registrationId)
+        val expected = MfaExpectedAccount(a.tenantId.uppercase(), a.objectId.uppercase(), a.username.uppercase())
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN)))
+        fixture.intercept = { op, _ ->
+            if (op == "ActivateNew") manager.handlePushNotification(validation())
+            null
         }
+        assertEquals(a.id, manager.registerAuthMethod(MfaRegistrationParameters.Activation(
+            "synthetic-code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)).registrationId)
     }
 
     @Test
@@ -327,7 +325,7 @@ class MfaSasIntegrationTest {
         val fixture = MfaTestFixture()
         val manager = fixture.manager()
         manager.updatePushRegistration(TOKEN)
-        for (expected in listOf(MfaExpectedAccount("tenant", a.objectId), MfaExpectedAccount(a.tenantId, ""),
+        for (expected in listOf(MfaExpectedAccount("tenant", a.objectId, a.username), MfaExpectedAccount(a.tenantId, "", a.username),
             MfaExpectedAccount(a.tenantId, a.objectId, " "))) {
             assertEquals("INVALID_CONFIGURATION", error { manager.registerAuthMethod(MfaRegistrationParameters.Activation(
                 "code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)) }.errorMessage)
@@ -337,7 +335,7 @@ class MfaSasIntegrationTest {
 
     @Test
     fun `validation answered after ActivateNew returns is not bound to that activation`() = runBlocking {
-        val fixture = MfaTestFixture().apply { activationValidationWait = 0 }
+        val fixture = MfaTestFixture().apply { simulatePrematureActivationSuccess = true }
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN))
         val manager = fixture.manager(store)
         assertEquals("INVALID_NOTIFICATION", error { manager.registerAuthMethod(registration()) }.errorMessage)
@@ -444,7 +442,8 @@ class MfaSasIntegrationTest {
 
     @Test
     fun `first rotation after enrollment uses activation replication scope if supplied`() = runBlocking {
-        for (scope in listOf("", "synthetic-scope")) {
+        for ((scope, challengeScope) in listOf("" to null, "synthetic-scope" to null,
+            "synthetic-scope" to "", "synthetic-scope" to "updated-scope")) {
             val fixture = MfaTestFixture()
             fixture.activationAccount = account().copy(replicationScope = scope)
             val store = MemoryMfaStore()
@@ -455,6 +454,12 @@ class MfaSasIntegrationTest {
             manager.handlePushNotification(validation())
             enrollment.await()
 
+            if (challengeScope != null) {
+                fixture.responseFields = { op, fields ->
+                    if (op == "PhoneAppAuthentication") fields + MfaXml("replicationScope", challengeScope) else fields
+                }
+                manager.handlePushNotification(auth()).single()
+            }
             val reopened = fixture.manager(store)
             val rotation = async { reopened.updatePushRegistration(NEW_TOKEN) }
             fixture.await("phoneAppStartDeviceTokenChangeV2Request")
@@ -463,6 +468,9 @@ class MfaSasIntegrationTest {
             assertEquals(scope, start.headers["x-ms-client-replication-scope"])
             reopened.handlePushNotification(validation(rotation = true))
             rotation.await()
+            val rotated = store.state.accounts.single()
+            assertNull(rotated.firstRotationScope)
+            assertEquals(challengeScope?.takeIf { it.isNotEmpty() } ?: scope, rotated.replicationScope)
         }
     }
 
@@ -548,16 +556,19 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `conflicting notification tenant cannot confirm even with matching username`() = runBlocking {
+    fun `wrong tenant cannot consume the validation attempt before the correct push`() = runBlocking {
         val fixture = MfaTestFixture()
         val manager = fixture.manager()
         manager.updatePushRegistration(TOKEN)
-        val enrollment = async { runCatching { manager.registerAuthMethod(registration()) } }
+        val enrollment = async { manager.registerAuthMethod(registration()) }
         fixture.await("ActivateNew")
-        manager.handlePushNotification(validation() + ("tenantId" to "different-tenant"))
-        assertTrue(enrollment.await().exceptionOrNull() is MfaSdkException)
-        assertFalse("ConfirmActivation" in operations(fixture))
+        val wrong = validation() + mapOf("tenantId" to "44444444-4444-4444-8444-444444444445", "guid" to OTHER_GUID)
+        assertEquals("INVALID_NOTIFICATION", error { manager.handlePushNotification(wrong) }.errorMessage)
+        assertEquals(listOf("ActivateNew"), operations(fixture))
         assertTrue(manager.registeredAuthMethods().isEmpty())
+        manager.handlePushNotification(validation())
+        assertEquals(account().display(), enrollment.await())
+        assertEquals(listOf("ActivateNew", "PhoneAppValidateDeviceToken", "ConfirmActivation"), operations(fixture))
     }
 
     @Test
@@ -607,25 +618,27 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `blank validation username cannot confirm with a wrong tenant or unbound callback`() = runBlocking {
-        for (push in listOf(validation() + ("tenantId" to "44444444-4444-4444-8444-444444444445"),
-            validation(rotation = true))) {
-            val fixture = MfaTestFixture()
-            fixture.intercept = { operation, _ ->
-                if (operation == "PhoneAppValidateDeviceToken") fixture.phone(operation, listOf(
-                    MfaXml("username"), MfaXml("accountName", "Other"), MfaXml("dosPreventer", "synthetic-dos")))
-                else null
+    fun `blank username from a different activation in the same tenant cannot supply metadata`() = runBlocking {
+        val fixture = MfaTestFixture().apply {
+            activationGuid = OTHER_GUID
+            responseFields = { op, fields ->
+                if (op == "PhoneAppValidateDeviceToken") fields.filterNot { it.name == "username" } +
+                    MfaXml("username") else fields
             }
-            val manager = fixture.manager(timeout = 500)
-            manager.updatePushRegistration(TOKEN)
-            val enrollment = async { runCatching { manager.registerAuthMethod(registration()) } }
-            fixture.await("ActivateNew")
-            runCatching { manager.handlePushNotification(push) }
-            assertTrue(withTimeout(5_000) { enrollment.await() }.exceptionOrNull() is MfaSdkException)
-            assertFalse(operations(fixture).contains("ConfirmActivation"))
-            assertTrue(manager.registeredAuthMethods().isEmpty())
         }
-        // Without a pending activation, a validation callback is not attached to any registration.
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN))
+        val manager = fixture.manager(store)
+        fixture.intercept = { op, _ ->
+            if (op == "ActivateNew") manager.handlePushNotification(validation())
+            null
+        }
+        assertEquals("SERVICE_REJECTED", error { manager.registerAuthMethod(registration()) }.errorMessage)
+        assertEquals(listOf("ActivateNew", "PhoneAppValidateDeviceToken"), operations(fixture))
+        assertTrue(store.state.accounts.isEmpty())
+    }
+
+    @Test
+    fun `validation without a pending activation is rejected without contacting SAS`() = runBlocking {
         val fixture = MfaTestFixture()
         val manager = fixture.manager()
         manager.updatePushRegistration(TOKEN)
@@ -1220,7 +1233,7 @@ class MfaSasIntegrationTest {
     @Test
     fun `absent policy flags are treated as false and permit number matching`() = runBlocking {
         val fixture = MfaTestFixture()
-        val flags = setOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")
+        val flags = setOf("returnLocationData", "isAppLockRequired", "pinChangeRequired", "userCredentialPolicy")
         fixture.responseFields = { operation, fields ->
             if (operation == "PhoneAppAuthentication") fields.filterNot { it.name in flags } else fields
         }
@@ -1232,7 +1245,7 @@ class MfaSasIntegrationTest {
     @Test
     fun `empty or affirmative required policy flags never authorize sessions or decisions`() = runBlocking {
         for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired")) {
-            for (value in listOf("", "yes")) {
+            for (value in if (flag == "isSilent") listOf(null, "", "yes") else listOf("", "yes")) {
                 val fixture = MfaTestFixture()
                 val store = registeredStore()
                 val manager = fixture.manager(store)
@@ -1469,7 +1482,7 @@ class MfaSasIntegrationTest {
     @Test
     fun `legacy guard with unknown start host cannot be disambiguated by current host`() = runBlocking {
         val first = account()
-        val second = account("other-method").copy(endpoint = "https://other.$HOST/pad")
+        val second = account("other-method").copy(endpoint = "https://other.$HOST$CALLBACK_PATH")
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(first, second),
             blockedTokenUpdates = setOf(first.id)))
         val fixture = MfaTestFixture()
@@ -1635,6 +1648,18 @@ class MfaSasIntegrationTest {
         }
         assertEquals("UNTRUSTED_ENDPOINT", error { manager.pullPendingNotifications() }.errorMessage)
         assertEquals(listOf("PhoneAppCheckForAuthentication"), operations(fixture))
+    }
+
+    @Test
+    fun `saved legacy route cannot be used for polling or V2 Start`() = runBlocking {
+        val legacy = account().copy(endpoint = "https://$HOST/pad")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(legacy)))
+        val fixture = MfaTestFixture()
+        val manager = fixture.manager(store)
+        assertEquals("UNTRUSTED_ENDPOINT", error { manager.pullPendingNotifications() }.errorMessage)
+        assertEquals("UNTRUSTED_ENDPOINT", error { manager.updatePushRegistration(NEW_TOKEN) }.errorMessage)
+        assertTrue(fixture.requests.isEmpty())
+        assertTrue(store.state.blockedTokenUpdates.isEmpty())
     }
 
     @Test

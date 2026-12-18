@@ -62,7 +62,7 @@ class MfaJavaInteropTest {
                         MfaOperation operation = manager.updatePushRegistration("opaque-token",
                             noResult);
                         manager.registerAuthMethod(new MfaRegistrationParameters.QrCode("qr", "customer-app",
-                                new MfaExpectedAccount("tenant", "object")),
+                                new MfaExpectedAccount("tenant", "object", "user")),
                             callback(caller, completed, failure, calls));
                         manager.registeredAuthMethods(registrations);
                         manager.handlePushNotification(Collections.emptyMap(), sessions);

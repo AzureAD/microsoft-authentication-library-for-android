@@ -5,6 +5,7 @@
 
 package com.microsoft.identity.nativeauth.mfa.internal
 
+import com.microsoft.identity.nativeauth.mfa.MfaExpectedAccount
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.io.ByteArrayInputStream
@@ -86,7 +87,10 @@ internal object MfaEndpointPolicy {
 
     /** Validates an EEID activation endpoint: `/eeid/activatev2/{entropy}/{target}/PfPaWs.asmx`. */
     fun activation(value: String): URI {
-        val uri = service(value)
+        val base = service(value)
+        val uri = if (base.path.orEmpty().endsWith("/PfPaWs.asmx", ignoreCase = true)) base
+            else service("https://${base.rawAuthority}" + base.path.orEmpty().trimEnd('/') + "/PfPaWs.asmx" +
+                (base.rawQuery?.let { "?$it" } ?: ""))
         requireMfa(EEID_ACTIVATION_PATH.matches(uri.path.orEmpty()), MfaErrorCode.UNTRUSTED_ENDPOINT)
         return uri
     }
@@ -97,7 +101,7 @@ internal object MfaEndpointPolicy {
 }
 
 /** Non-empty Entra GUID, such as the customer application (client) ID used for EEID enrollment and rotation. */
-internal object MfaCustomerAppId {
+internal object MfaGuid {
     private val FORMAT = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private const val EMPTY = "00000000-0000-0000-0000-000000000000"
 
@@ -110,18 +114,11 @@ internal object MfaCustomerAppId {
     }
 }
 
-/** Signed-in identity the ActivateNew result must match; GUIDs are lowercase and the username is optional. */
-internal class MfaIdentity(val tenantId: String, val objectId: String, val username: String?) {
-    fun requireMatch(tenantId: String, objectId: String, username: String) = requireMfa(
-        tenantId.equals(this.tenantId, true) && objectId.equals(this.objectId, true) &&
-            (this.username == null || username.equals(this.username, true)), MfaErrorCode.ACCOUNT_MISMATCH)
-}
-
 internal class MfaActivation(
     val code: String,
     val endpoint: URI,
     val customerAppId: String,
-    val expectedAccount: MfaIdentity
+    val expectedAccount: MfaExpectedAccount
 ) {
     val legacyDigest: String get() = MfaProof.digest("$code\u0000$endpoint")
     val digest: String get() {
@@ -133,26 +130,21 @@ internal class MfaActivation(
 
 internal object MfaActivationParser {
     fun parse(input: MfaRegistrationParameters): MfaActivation {
-        val (pair, appId) = when (input) {
-            is MfaRegistrationParameters.Activation -> (input.code to input.url) to input.customerAppId
-            is MfaRegistrationParameters.QrCode -> qr(input.text) to input.customerAppId
+        val (rawCode, url) = when (input) {
+            is MfaRegistrationParameters.Activation -> input.code to input.url
+            is MfaRegistrationParameters.QrCode -> qr(input.text)
         }
-        val customerAppId = MfaCustomerAppId.canonical(appId)
+        val customerAppId = MfaGuid.canonical(input.customerAppId)
         val expected = input.expectedAccount
-        val expectedUsername = expected.username?.trim()
-        requireMfa(expectedUsername == null || expectedUsername.isNotEmpty() && expectedUsername.length <= 1024 &&
+        val expectedUsername = expected.username.trim()
+        requireMfa(expectedUsername.length in 1..1024 &&
             expectedUsername.none { it.isISOControl() }, MfaErrorCode.INVALID_CONFIGURATION)
-        val identity = MfaIdentity(MfaCustomerAppId.canonical(expected.tenantId),
-            MfaCustomerAppId.canonical(expected.objectId), expectedUsername)
-        val code = pair.first.trim()
+        val identity = MfaExpectedAccount(MfaGuid.canonical(expected.tenantId),
+            MfaGuid.canonical(expected.objectId), expectedUsername)
+        val code = rawCode.trim()
         requireMfa(code.isNotBlank() && code.toByteArray().size <= 1024 &&
             code.none { it.isISOControl() }, MfaErrorCode.INVALID_ACTIVATION)
-        val base = MfaEndpointPolicy.service(pair.second.trim())
-        val endpoint = MfaEndpointPolicy.activation(
-            if (base.path.orEmpty().substringAfterLast("/").equals("PfPaWs.asmx", true)) base.toString()
-            else "https://${base.rawAuthority}" + base.path.orEmpty().trimEnd('/') + "/PfPaWs.asmx" +
-                (base.rawQuery?.let { "?$it" } ?: ""))
-        return MfaActivation(code, endpoint, customerAppId, identity)
+        return MfaActivation(code, MfaEndpointPolicy.activation(url.trim()), customerAppId, identity)
     }
 
     private fun qr(text: String): Pair<String, String> {

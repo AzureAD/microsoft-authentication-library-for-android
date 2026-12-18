@@ -8,6 +8,7 @@ import com.microsoft.identity.client.tokenprovider.TokenProvider
 import com.microsoft.identity.client.tokenprovider.TokenProviderParameters
 import com.microsoft.identity.client.tokenprovider.TokenProviderResult
 import com.microsoft.identity.common.java.net.HttpClient
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.CALLBACK_PATH
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.GRAPH_DELETE
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.NEW_TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
@@ -84,7 +85,7 @@ class MfaDeletionTest {
     fun `polling skips a registration deleted mid-poll and still returns other sessions`() = runBlocking {
         val fixture = MfaTestFixture()
         val other = account("other").copy(dosPreventer = "other",
-            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
         val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
         val polling = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
@@ -110,7 +111,7 @@ class MfaDeletionTest {
     fun `polling omits an earlier session whose registration is deleted before the poll finishes`() = runBlocking {
         val fixture = MfaTestFixture()
         val other = account("other").copy(dosPreventer = "other",
-            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
         val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
         val polling = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()
@@ -136,7 +137,7 @@ class MfaDeletionTest {
     fun `polling skips a registration re-enrolled with the same id mid-poll`() = runBlocking {
         val fixture = MfaTestFixture()
         val other = account("other").copy(dosPreventer = "other",
-            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com/pad")
+            endpoint = "https://other.mobileappcommunicator.auth.microsoft.com$CALLBACK_PATH")
         val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(account(), other))))
         val polling = CompletableDeferred<Unit>()
         val resume = CompletableDeferred<Unit>()

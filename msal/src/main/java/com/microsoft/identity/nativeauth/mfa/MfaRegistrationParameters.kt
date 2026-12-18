@@ -13,7 +13,7 @@ package com.microsoft.identity.nativeauth.mfa
 sealed class MfaRegistrationParameters {
     /**
      * Customer Microsoft Entra application (client) ID used for this enrollment, as provided during
-     * onboarding. It is not the application object ID. The SDK persists it with the registration and
+     * onboarding. It is not the application object ID or SAS ApplicationId. The SDK persists it and
      * sends it when rotating the push token, so it must be a non-empty GUID.
      */
     abstract val customerAppId: String
@@ -31,8 +31,11 @@ sealed class MfaRegistrationParameters {
      * @property expectedAccount Signed-in user the enrollment must belong to.
      */
     @ExperimentalMfaApi
-    class QrCode(val text: String, override val customerAppId: String,
-        override val expectedAccount: MfaExpectedAccount) : MfaRegistrationParameters() {
+    class QrCode(
+        val text: String,
+        override val customerAppId: String,
+        override val expectedAccount: MfaExpectedAccount
+    ) : MfaRegistrationParameters() {
         override fun equals(other: Any?): Boolean = other is QrCode && text == other.text &&
             customerAppId == other.customerAppId && expectedAccount == other.expectedAccount
 
@@ -54,8 +57,12 @@ sealed class MfaRegistrationParameters {
      * @property expectedAccount Signed-in user the enrollment must belong to.
      */
     @ExperimentalMfaApi
-    class Activation(val code: String, val url: String, override val customerAppId: String,
-        override val expectedAccount: MfaExpectedAccount) : MfaRegistrationParameters() {
+    class Activation(
+        val code: String,
+        val url: String,
+        override val customerAppId: String,
+        override val expectedAccount: MfaExpectedAccount
+    ) : MfaRegistrationParameters() {
         override fun equals(other: Any?): Boolean = other is Activation && code == other.code &&
             url == other.url && customerAppId == other.customerAppId && expectedAccount == other.expectedAccount
 

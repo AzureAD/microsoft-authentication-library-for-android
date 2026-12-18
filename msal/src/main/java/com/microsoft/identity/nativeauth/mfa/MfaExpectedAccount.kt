@@ -13,14 +13,13 @@ package com.microsoft.identity.nativeauth.mfa
  * Do not use in production applications.
  * @property tenantId Microsoft Entra tenant ID (GUID) of the signed-in user.
  * @property objectId Microsoft Entra object ID (GUID) of the signed-in user.
- * @property username Optional username the service reports for the user; when supplied it must
- * match case-insensitively. Omit it when the host only knows a different sign-in identifier.
+ * @property username Signed-in username to compare case-insensitively with ActivateNew.
  */
 @ExperimentalMfaApi
-class MfaExpectedAccount @JvmOverloads constructor(
+class MfaExpectedAccount(
     val tenantId: String,
     val objectId: String,
-    val username: String? = null
+    val username: String
 ) {
     override fun equals(other: Any?): Boolean =
         other is MfaExpectedAccount && tenantId == other.tenantId &&
@@ -29,7 +28,7 @@ class MfaExpectedAccount @JvmOverloads constructor(
     override fun hashCode(): Int {
         var result = tenantId.hashCode()
         result = 31 * result + objectId.hashCode()
-        result = 31 * result + (username?.hashCode() ?: 0)
+        result = 31 * result + username.hashCode()
         return result
     }
 

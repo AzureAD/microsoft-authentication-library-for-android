@@ -7,9 +7,8 @@ package com.microsoft.identity.nativeauth.mfa
 import com.microsoft.identity.common.java.net.HttpClient
 import com.microsoft.identity.nativeauth.mfa.internal.*
 import java.util.Collections
-import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
@@ -39,9 +38,9 @@ internal class MfaTestFixture : MfaTransport {
     var completionAccountResult = "Success"
     var responseVersion: String? = "1.6"
     var responseFields: (String, List<MfaXml>) -> List<MfaXml> = { _, fields -> fields }
-    // Like SAS, ActivateNew waits (bounded) for this device to answer its validation push.
-    var activationValidationWait = 1_000L
-    private val validations = AtomicInteger()
+    var activationGuid = GUID
+    var simulatePrematureActivationSuccess = false
+    @Volatile private var validation: CompletableDeferred<String>? = null
     var graphDelete: suspend (MfaWireRequest) -> MfaWireResponse = { MfaWireResponse(204, byteArrayOf()) }
 
     fun manager(store: MfaStore = MemoryMfaStore(), timeout: Long = 5_000): MfaSdkManager =
@@ -64,7 +63,12 @@ internal class MfaTestFixture : MfaTransport {
         val operation = if (soap) xml.child("Body").children.single().name
             else request.headers.getValue("x-ms-mac-action")
         val fields = if (soap) xml.child("Body").children.single() else xml.child("request").children.single()
-        val validationsBefore = validations.get()
+        val pending = if (operation == "ActivateNew") {
+            CompletableDeferred<String>().also { validation = it }
+        } else null
+        if (operation == "PhoneAppValidateDeviceToken") {
+            validation?.complete(fields.child("phoneAppContext").required("guid"))
+        }
         operations.send(operation)
         intercept(operation, fields)?.let { return it }
         val account = activationAccount
@@ -79,8 +83,10 @@ internal class MfaTestFixture : MfaTransport {
                     params.required("DeviceName")
                     params.required("Version")
                     assertTrue(params.required("OathCounter").toLong() >= 0)
-                    withTimeoutOrNull(activationValidationWait) {
-                        while (validations.get() == validationsBefore) delay(5)
+                    // SAS waits for its own GUID. The SDK answers at most one push per activation.
+                    if (!simulatePrematureActivationSuccess &&
+                        withTimeoutOrNull(1_000) { checkNotNull(pending).await() } != activationGuid) {
+                        return soap(operation, listOf(MfaXml("ActivateNewResult", "false")), errorCode = "1")
                     }
                     listOf(MfaXml("ActivateNewResult", "true"), MfaXml("activationInfo", children = listOfNotNull(
                         MfaXml("Username", account.username), MfaXml("OathTokenSecretKey", account.secret),
@@ -106,7 +112,6 @@ internal class MfaTestFixture : MfaTransport {
             "PhoneAppValidateDeviceToken" -> {
                 assertEquals(TOKEN, fields.child("phoneAppContext").required("deviceToken"))
                 assertEquals("yes", fields.value("validationResult"))
-                validations.incrementAndGet()
                 listOf(MfaXml("username", account.username), MfaXml("accountName", account.name),
                     MfaXml("groupKey", "synthetic-group"), MfaXml("dosPreventer", account.dosPreventer))
             }
