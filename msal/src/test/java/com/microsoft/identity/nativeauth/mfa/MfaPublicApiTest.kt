@@ -52,6 +52,7 @@ class MfaPublicApiTest {
         for (type in listOf(
             MfaRegistrationParameters.QrCode::class.java,
             MfaRegistrationParameters.Activation::class.java,
+            MfaExpectedAccount::class.java,
             MfaRegistrationResult::class.java,
             MfaAction.Approve::class.java
         )) {
@@ -64,17 +65,29 @@ class MfaPublicApiTest {
 
     @Test
     fun `public value models compare every field and retain value hashing`() {
+        val identity = MfaExpectedAccount("tenant", "object", "user")
         val cases = listOf(
             listOf(
-                MfaRegistrationParameters.QrCode("text"),
-                MfaRegistrationParameters.QrCode("text"),
-                MfaRegistrationParameters.QrCode("other")
+                MfaRegistrationParameters.QrCode("text", "app", identity),
+                MfaRegistrationParameters.QrCode("text", "app", identity),
+                MfaRegistrationParameters.QrCode("other", "app", identity),
+                MfaRegistrationParameters.QrCode("text", "other", identity),
+                MfaRegistrationParameters.QrCode("text", "app", MfaExpectedAccount("tenant", "other", "user"))
             ),
             listOf(
-                MfaRegistrationParameters.Activation("code", "url"),
-                MfaRegistrationParameters.Activation("code", "url"),
-                MfaRegistrationParameters.Activation("other", "url"),
-                MfaRegistrationParameters.Activation("code", "other")
+                MfaRegistrationParameters.Activation("code", "url", "app", identity),
+                MfaRegistrationParameters.Activation("code", "url", "app", identity),
+                MfaRegistrationParameters.Activation("other", "url", "app", identity),
+                MfaRegistrationParameters.Activation("code", "other", "app", identity),
+                MfaRegistrationParameters.Activation("code", "url", "other", identity),
+                MfaRegistrationParameters.Activation("code", "url", "app", MfaExpectedAccount("tenant", "object", "other"))
+            ),
+            listOf(
+                MfaExpectedAccount("tenant", "object", "user"),
+                MfaExpectedAccount("tenant", "object", "user"),
+                MfaExpectedAccount("other", "object", "user"),
+                MfaExpectedAccount("tenant", "other", "user"),
+                MfaExpectedAccount("tenant", "object", "other")
             ),
             listOf(
                 MfaRegistrationResult("registration", "Account", "user"),
@@ -124,6 +137,7 @@ class MfaPublicApiTest {
         val cases = listOf(
             MfaErrorType.PUSH_TOKEN_MISSING to MfaSdkException::isPushTokenMissing,
             MfaErrorType.REGISTRATION_NOT_FOUND to MfaSdkException::isRegistrationNotFound,
+            MfaErrorType.REENROLLMENT_REQUIRED to MfaSdkException::isReenrollmentRequired,
             MfaErrorType.INVALID_CHALLENGE to MfaSdkException::isInvalidChallenge,
             MfaErrorType.INVALID_CODE to MfaSdkException::isInvalidCode,
             MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT to MfaSdkException::isUserSignedInWithMismatchedAccount,
@@ -162,8 +176,10 @@ class MfaPublicApiTest {
     fun `model string representations omit activation numbers and account identifiers`() {
         val sensitive = "sensitive-test-value"
         val models = listOf(
-            MfaRegistrationParameters.QrCode(sensitive),
-            MfaRegistrationParameters.Activation(sensitive, sensitive),
+            MfaRegistrationParameters.QrCode(sensitive, sensitive, MfaExpectedAccount(sensitive, sensitive, sensitive)),
+            MfaRegistrationParameters.Activation(sensitive, sensitive, sensitive,
+                MfaExpectedAccount(sensitive, sensitive, sensitive)),
+            MfaExpectedAccount(sensitive, sensitive, sensitive),
             MfaRegistrationResult(sensitive, sensitive, sensitive),
             MfaAuthSession.create(sensitive, sensitive, sensitive, sensitive, true, mapOf("opaque" to sensitive)),
             MfaAction.Approve(sensitive)
@@ -199,11 +215,13 @@ class MfaPublicApiTest {
         return listOf(
             "updatePushRegistration" to { manager.updatePushRegistration("opaque-fcm-token") },
             "registerAuthMethod QR" to {
-                manager.registerAuthMethod(MfaRegistrationParameters.QrCode("activation-input"))
+                manager.registerAuthMethod(MfaRegistrationParameters.QrCode("activation-input", "customer-app",
+                    MfaExpectedAccount("tenant", "object", "user")))
             },
             "registerAuthMethod manual" to {
                 manager.registerAuthMethod(
-                    MfaRegistrationParameters.Activation("activation-code", "https://example.invalid")
+                    MfaRegistrationParameters.Activation("activation-code", "https://example.invalid", "customer-app",
+                        MfaExpectedAccount("tenant", "object", "user"))
                 )
             },
             "registeredAuthMethods" to { manager.registeredAuthMethods() },

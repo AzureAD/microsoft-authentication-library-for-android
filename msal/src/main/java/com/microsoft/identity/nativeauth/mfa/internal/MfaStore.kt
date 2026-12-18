@@ -80,8 +80,8 @@ internal class EncryptedMfaStore(context: Context, name: String) : MfaStore {
         root.get("token")?.let { requiredString(root, "token") }
         for (account in accounts.asJsonArray) {
             requireMfa(account.isJsonObject, MfaErrorCode.STORAGE_FAILURE)
-            if (account.asJsonObject.has("tokenUpdateEndpoint")) {
-                requiredString(account.asJsonObject, "tokenUpdateEndpoint")
+            for (field in listOf("tokenUpdateEndpoint", "customerAppId", "firstRotationScope")) {
+                if (account.asJsonObject.has(field)) requiredString(account.asJsonObject, field)
             }
             for (field in listOf("id", "name", "username", "secret", "tenantId", "objectId",
                 "endpoint", "token", "previousToken", "dosPreventer", "groupKey", "replicationScope", "routingHint", "countryCode")) {

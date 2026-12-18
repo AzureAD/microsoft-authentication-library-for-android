@@ -8,6 +8,7 @@ import com.google.gson.Gson
 import com.microsoft.identity.client.tokenprovider.TokenProvider
 import com.microsoft.identity.client.tokenprovider.TokenProviderResult
 import com.microsoft.identity.common.java.net.HttpClient
+import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.CALLBACK_PATH
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.HOST
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.NEW_TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
@@ -161,7 +162,7 @@ class MfaDurableFileTest {
     fun `deleted uncertain update rejects late validation after restart without blocking distinguishable accounts`() = runBlocking {
         for (legacy in listOf(false, true)) {
             val name = "blocked-update-$legacy"
-            val target = account().copy(endpoint = "https://moved.$HOST/pad",
+            val target = account().copy(endpoint = "https://moved.$HOST$CALLBACK_PATH",
                 tokenUpdateEndpoint = if (legacy) null else account().endpoint)
             // With a legacy guard even another host in the same tenant is ambiguous.
             val ambiguous = account("ambiguous").copy(endpoint = if (legacy) target.endpoint else account().endpoint)

@@ -5,6 +5,7 @@
 
 package com.microsoft.identity.nativeauth.mfa.internal
 
+import com.microsoft.identity.nativeauth.mfa.MfaExpectedAccount
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.io.ByteArrayInputStream
@@ -73,15 +74,61 @@ internal object MfaEndpointPolicy {
         requireMfa(relativeEndpoint.isNotEmpty() && relativeEndpoint.none { it == '\\' || it.isISOControl() },
             MfaErrorCode.UNTRUSTED_ENDPOINT)
         val supplied = service(if (relativeEndpoint.startsWith("https://")) relativeEndpoint else "https://$relativeEndpoint")
-        // A host-only legacy hint needs /pad; explicit service paths and queries are authoritative.
-        return if (supplied.path.isNullOrEmpty() || supplied.path == "/") {
-            service("https://${supplied.rawAuthority}/pad" +
+        val path = supplied.path.orEmpty()
+        // A host-only hint maps to the confirmed EEID callback; an explicit path is used as supplied,
+        // but only the EEID MobileAppCommunicator route is accepted (never the legacy /mac/ route).
+        if (path.isEmpty() || path == "/") {
+            return service("https://${supplied.rawAuthority}$EEID_CALLBACK_PATH" +
                 (supplied.rawQuery?.let { "?$it" } ?: ""))
-        } else supplied
+        }
+        return callback(supplied)
+    }
+
+    // Only incoming host hints can omit the path. Never reconstruct a saved request URL.
+    fun storedCallback(value: String): URI = callback(service(value))
+
+    private fun callback(supplied: URI): URI {
+        val path = supplied.path.orEmpty()
+        requireMfa(path.equals(EEID_CALLBACK_PATH, true) || path.equals("$EEID_CALLBACK_PATH/", true),
+            MfaErrorCode.UNTRUSTED_ENDPOINT)
+        return supplied
+    }
+
+    /** Validates an EEID activation endpoint: `/eeid/activatev2/{entropy}/{target}/PfPaWs.asmx`. */
+    fun activation(value: String): URI {
+        val base = service(value)
+        val uri = if (base.path.orEmpty().endsWith("/PfPaWs.asmx", ignoreCase = true)) base
+            else service("https://${base.rawAuthority}" + base.path.orEmpty().trimEnd('/') + "/PfPaWs.asmx" +
+                (base.rawQuery?.let { "?$it" } ?: ""))
+        requireMfa(EEID_ACTIVATION_PATH.matches(uri.path.orEmpty()), MfaErrorCode.UNTRUSTED_ENDPOINT)
+        return uri
+    }
+
+    private const val EEID_CALLBACK_PATH = "/eeid/mac/MobileAppCommunicator.svc"
+    private val EEID_ACTIVATION_PATH =
+        Regex("/eeid/activatev2/[A-Za-z0-9._~-]+/[A-Za-z0-9._~-]+/PfPaWs\\.asmx", RegexOption.IGNORE_CASE)
+}
+
+/** Non-empty Entra GUID, such as the customer application (client) ID used for EEID enrollment and rotation. */
+internal object MfaGuid {
+    private val FORMAT = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+    private const val EMPTY = "00000000-0000-0000-0000-000000000000"
+
+    fun isValid(value: String): Boolean = FORMAT.matches(value) && value != EMPTY
+
+    fun canonical(value: String): String {
+        val normalized = value.trim().lowercase(Locale.ROOT)
+        requireMfa(isValid(normalized), MfaErrorCode.INVALID_CONFIGURATION)
+        return normalized
     }
 }
 
-internal class MfaActivation(val code: String, val endpoint: URI) {
+internal class MfaActivation(
+    val code: String,
+    val endpoint: URI,
+    val customerAppId: String,
+    val expectedAccount: MfaExpectedAccount
+) {
     val legacyDigest: String get() = MfaProof.digest("$code\u0000$endpoint")
     val digest: String get() {
         val canonical = "https://${endpoint.host.lowercase(Locale.ROOT)}${endpoint.rawPath}" +
@@ -92,19 +139,21 @@ internal class MfaActivation(val code: String, val endpoint: URI) {
 
 internal object MfaActivationParser {
     fun parse(input: MfaRegistrationParameters): MfaActivation {
-        val pair = when (input) {
+        val (rawCode, url) = when (input) {
             is MfaRegistrationParameters.Activation -> input.code to input.url
             is MfaRegistrationParameters.QrCode -> qr(input.text)
         }
-        val code = pair.first.trim()
+        val customerAppId = MfaGuid.canonical(input.customerAppId)
+        val expected = input.expectedAccount
+        val expectedUsername = expected.username.trim()
+        requireMfa(expectedUsername.length in 1..1024 &&
+            expectedUsername.none { it.isISOControl() }, MfaErrorCode.INVALID_CONFIGURATION)
+        val identity = MfaExpectedAccount(MfaGuid.canonical(expected.tenantId),
+            MfaGuid.canonical(expected.objectId), expectedUsername)
+        val code = rawCode.trim()
         requireMfa(code.isNotBlank() && code.toByteArray().size <= 1024 &&
             code.none { it.isISOControl() }, MfaErrorCode.INVALID_ACTIVATION)
-        val base = MfaEndpointPolicy.service(pair.second.trim())
-        val endpoint = if (base.path.orEmpty().substringAfterLast("/").equals("PfPaWs.asmx", true)) base
-        else MfaEndpointPolicy.service("https://${base.rawAuthority}" +
-            base.path.orEmpty().trimEnd('/') + "/PfPaWs.asmx" +
-            (base.rawQuery?.let { "?$it" } ?: ""))
-        return MfaActivation(code, endpoint)
+        return MfaActivation(code, MfaEndpointPolicy.activation(url.trim()), customerAppId, identity)
     }
 
     private fun qr(text: String): Pair<String, String> {
