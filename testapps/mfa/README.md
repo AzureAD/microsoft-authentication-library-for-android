@@ -1,11 +1,14 @@
 <!-- Copyright (c) Microsoft Corporation. Licensed under the MIT License. -->
 # MFA PoC - Live
 
-This debug-only Android app handles enrollment and explicit sign-in decisions through
-the **local `:msal` project**. It does not sign in to a relying app or issue its token.
+Use this debug-only Android app to test multifactor authentication (MFA) through
+the **local Microsoft Authentication Library (MSAL) project `:msal`**.
+It does not sign in to a relying app or issue its token.
 Use a separate browser to verify that the *same* sign-in reached the protected page
 after approval, or was rejected after denial.
 
+**Current build (`ec281ba4d`):** Enrollment, sign-in decisions and push updates
+are available. There is no MSAL account picker for enrollment or Graph deletion UI.
 The host descends from phase 1 (`c8574352d`), live same-device (`2a71d22f3`),
 retained portal (`f029171f1`) and deep-link-only (`3fb5081d8a8acca1b6b4232942a804e1f9983ece`).
 The deep-link POC recorded a tester-confirmed live pass. That was the **old client**;
@@ -14,6 +17,15 @@ The experimental MFA sources, consumer rules and SDK dependencies here match
 [the SDK revision](https://github.com/AzureAD/microsoft-authentication-library-for-android/commit/6bc7d60aa3c88d15695aa90c60ea4fdb52c169bd)
 from AzureAD/microsoft-authentication-library-for-android#2653. There is no runtime
 standalone `:mfa` dependency, mock mode, policy override or alternative transport.
+
+**Planned build (for review, not a live pass):** Apply the enrollment and token
+changes from AzureAD/microsoft-authentication-library-for-android#2678 (`5bc1eb562`)
+on top of AzureAD/microsoft-authentication-library-for-android#2674 (`ad8ad1b7d`,
+Graph deletion). The two tips diverge at `8df94696f`. The former still pins
+Common `62e8c02ad` from the closed, unmerged
+AzureAD/microsoft-authentication-library-common-for-android#3403. Use the latter's
+Common pin (`c643c72a6`, matching `dev` at review), not the stale transport or
+this host's old pin (`1b7310fed`). Verify the integrated build before testing.
 
 ## Configure, verify and install
 
@@ -51,15 +63,37 @@ not provision the package or change its signer. Open **MFA PoC - Live**.
 
 ## Live checklist
 
+Steps marked **Planned** describe proposed controls and results. Skip those steps
+on the current build. Use two disposable accounts, A and B, and keep another
+working sign-in method for each before testing deletion.
+
+### Prepare the planned build
+
+Ask the owner for the MSAL client registration, tenant, redirect URI for the
+approved package and signing certificate, and the onboarded customer Entra
+application ID (`customerAppId`, a nonzero dashed GUID). Keep these settings
+in ignored local configuration. Don't guess the customer ID from Firebase,
+the package or the MSAL client ID. If provisioning is missing, mark the test
+blocked. Never substitute another app's identity.
+
+For deletion, the owner must enable delegated Microsoft Graph
+`https://graph.microsoft.com/UserAuthenticationMethod.ReadWrite` and browser-based
+MSAL authorization with the essential `ngcmfa` claim in the method's tenant.
+Use a supported commercial tenant and an approved sign-in that can satisfy
+that challenge.
+
+### Enroll and test sign-ins
+
 | Action on phone | What to check |
 |---|---|
 | **Allow visible notifications** (Android 13+); check **MFA sign-in requests** channel | Permission affects tray visibility, not token acquisition or guaranteed delivery. Wait for `UPDATE_COMPLETE` before enrolling. **Retry push setup** reacquires the real token after a setup problem; a token alone does not prove service routing. |
-| **Add work or school account** → **Paste activation QR text (not a camera scanner)** → **Register QR text** | Paste fresh decoded QR text; tap once and keep the app foregrounded for the validation data push. `REGISTERED` and a listed account require SDK completion. Verify the registration in the hosted setup. |
-| **Activation code** + **Activation URL** → **Register manual activation** | Use a separate clean assignment with a fresh pair. Inputs clear; validation must arrive independently while enrollment waits. No camera scan, injected validation or automatic replay. |
+| **Planned:** Under **Add work or school account**, tap **Sign in with MSAL**. Select A and finish sign-in. | The app shows A. Every enrollment path uses the signed-in tenant ID, tenant-local object ID and username as `MfaExpectedAccount`, plus the configured `customerAppId`. Neither the QR text nor a website session establishes that identity. |
+| In A's hosted setup, get fresh pairing data. Paste the decoded text into **Paste activation QR text (not a camera scanner)**. Tap **Register QR text** once. Keep the app open for validation. | Wait for `REGISTERED` and A under **Accounts and pending requests**. Finish any test challenge in the original setup and verify A's method there. |
+| Repeat for B (in the planned build, first tap **Sign in with MSAL** and select B). Enter B's fresh **Activation code** and **Activation URL**. Tap **Register manual activation**. | Inputs clear. After validation, `REGISTERED` appears, both accounts are listed and B's hosted setup confirms the new method. |
+| **Planned:** On a separate clean assignment, cancel MSAL sign-in or use an owner-provided mismatched test assignment. | No enrollment without a signed-in account. A mismatch stops before confirmation and saves no method. Use fresh pairing data for the next attempt. |
 | Start a fresh sign-in in another browser. Under **Pending sign-ins**, enter **Number shown in your browser** and tap **Approve** | `DELIVERY_PROCESSED (1)` identifies delivery, not a pull. Check the foreground account. `APPROVED` acknowledges only the decision. Verify the original browser reached the expected page. |
 | On another attempt tap **Refresh accounts / pull requests** → **Deny** | `PULL_COMPLETE` is a successful pull, including an empty one. `DENIED` needs no number. Verify the original browser rejected access. A read/pull error is not an empty success. |
 | With multiple requests, rotate or background the app and tap one request’s notification | `TAP_PROCESSED (1)` and **Opened from notification** identify a fresh fetch for that request. The tray contains no account, number or decision button. Test process restart by retaining app data and the notification, **not** force-stop or clear data. No decision or number is restored. |
-| Rotate the real FCM token using the owner-approved in-place procedure | `CHANGED_TOKEN_UPDATE_COMPLETE` requires a changed token observed within this process **and** successful SDK update. Across restart, token comparison is unavailable. Verify the same method gets a new real sign-in without pulling or reenrollment. |
 
 Try missing input, a service-rejected number, duplicate delivery, offline pull
 and two provisioned accounts only on fresh owner-approved attempts. Account
@@ -68,6 +102,35 @@ Only `INVALID_CODE` allows correction on the same row. An expired/replay-blocked
 request is discarded. A general failure is **not** denial or permission to
 retry, switch decisions or downgrade to ordinary approval. A submitted decision's
 durable replay guard and encrypted method state belong to MSAL, not the UI.
+
+### Change the push token
+
+Keep the app running and its data intact for this test:
+
+1. Have the owner rotate the Firebase Cloud Messaging (FCM) token in place.
+   **Retry push setup** alone doesn't prove a change. If the process restarts
+   or no change is observed, mark rotation unverified.
+2. Wait for `CHANGED_TOKEN_UPDATE_COMPLETE`. Start a new browser sign-in for A.
+   Without pulling or enrolling again, approve the new push and verify browser
+   access. Repeat for B. **Planned:** Both phases of the V2 update use each
+   registration's saved `customerAppId`.
+3. **Planned:** If the app shows **Re-enrollment required**, get fresh pairing
+   data for each affected account and repeat enrollment. Verify the replacement
+   by push. If the registration ID changed, delete only the old method before
+   retrying rotation. Stop if you can't distinguish the two.
+
+### Planned: Delete one MFA method
+
+Start with A and B enrolled. This deletes a real method, not the MSAL account.
+Use separate owner-controlled attempts for error cases.
+
+| Action | Pass result |
+|---|---|
+| Under **Accounts and pending requests**, tap **Delete MFA method** on A's row. Check the account and method, then tap **Cancel**. | No authorization or deletion starts. Both methods remain in the app and hosted security settings. |
+| On A's row, tap **Delete MFA method** → **Delete**. Cancel the browser prompt, or select B if prompted. | Cancellation or an account mismatch stops the operation before Graph deletion. Both rows remain. |
+| Repeat **Delete MFA method** → **Delete** for A. In the browser, authorize as A and complete any consent and extra verification. Return to the app. | **MFA method deleted** appears only after Graph confirms removal (204) or absence (404) and local cleanup succeeds. A's targeted method and pending requests disappear. Refresh hosted security settings to verify absence. B still receives a fresh push. |
+| On a separate attempt, have the owner arrange a rejected request or an interrupted response after submission. | **Delete failed** for rejection or **Delete outcome unknown** for an uncertain result. No false success, automatic retry or premature local removal. Check hosted settings with the owner before any further action. If Graph succeeded but local cleanup failed, don't claim completion. |
+| After confirmed removal, tap **Sign in with MSAL** → A. Use fresh setup data and tap **Register QR text**. | A is listed again. Confirm the new method in hosted settings, then approve a fresh push and check the original browser. B is unchanged. |
 
 ## Same-device options retained from the host
 
@@ -101,7 +164,7 @@ an uncertain submission.
 `UPDATE_UNCERTAIN` blocks automatic and manual token-update replay, including after
 a process restart. Consult the service owner before recovery. Unsupported policies
 do not produce a deny-only session; do not bypass policy to demonstrate a pass.
-Use supported commercial-cloud endpoints. This port has no Graph cleanup; have
+Use supported commercial-cloud endpoints. The current build has no Graph cleanup; have
 the owner reconcile remote methods before clearing local data. Record only build
 and APK hashes, anonymized counts, fixed status labels and independent hosted
 outcomes. **Build/unit-test success is not live device, rotation or browser evidence.**
