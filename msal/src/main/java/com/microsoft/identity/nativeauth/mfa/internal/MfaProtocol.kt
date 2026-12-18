@@ -80,6 +80,14 @@ internal object MfaEndpointPolicy {
             return service("https://${supplied.rawAuthority}$EEID_CALLBACK_PATH" +
                 (supplied.rawQuery?.let { "?$it" } ?: ""))
         }
+        return callback(supplied)
+    }
+
+    // Only incoming host hints can omit the path. Never reconstruct a saved request URL.
+    fun storedCallback(value: String): URI = callback(service(value))
+
+    private fun callback(supplied: URI): URI {
+        val path = supplied.path.orEmpty()
         requireMfa(path.equals(EEID_CALLBACK_PATH, true) || path.equals("$EEID_CALLBACK_PATH/", true),
             MfaErrorCode.UNTRUSTED_ENDPOINT)
         return supplied

@@ -80,7 +80,7 @@ internal class MfaEngine(
                     if (account.token == token || id in state.blockedTokenUpdates) return@reserve null
                     // Registrations saved before customerAppId was persisted cannot prove their enrollment app.
                     if (account.customerAppId == null) return@reserve null
-                    val endpoint = MfaEndpointPolicy.notification(account.endpoint)
+                    val endpoint = MfaEndpointPolicy.storedCallback(account.endpoint)
                     if (state.blocksDeletedUpdate(account.tenantId, endpoint.host)) return@reserve null
                     // A late validation identifies only its host and tenant, not its registration.
                     // Older guards did not record the start endpoint, which may since have changed.
@@ -119,10 +119,13 @@ internal class MfaEngine(
             }
             mutex.withLock {
                 val state = load()
-                requireMfa(state.blockedTokenUpdates.isEmpty() &&
-                    state.accounts.all { it.token == token || it.customerAppId == null },
+                val stale = state.accounts.filter { it.token != token }
+                requireMfa(state.blockedTokenUpdates.isEmpty() && stale.all { it.customerAppId == null },
                     MfaErrorCode.OUTCOME_UNKNOWN)
-                requireMfa(state.accounts.all { it.token == token }, MfaErrorCode.INVALID_CONFIGURATION)
+                if (stale.isNotEmpty()) {
+                    throw MfaProtocolException(MfaErrorCode.REENROLLMENT_REQUIRED,
+                        registrationIdsRequiringReenrollment = stale.map { it.id })
+                }
             }
         } finally {
             withContext(NonCancellable) { mutex.withLock { updating = false } }
@@ -369,7 +372,7 @@ internal class MfaEngine(
             account to ++refreshSequence
         }
         val response = client.phoneApp("PhoneAppCheckForAuthentication",
-            MfaEndpointPolicy.notification(account.endpoint), listOf(
+            MfaEndpointPolicy.storedCallback(account.endpoint), listOf(
                 MfaXml("dosPreventer", account.dosPreventer),
                 MfaXml("deviceToken", account.token, mapOf("notificationType" to "gcm")),
                 MfaXml("previousDeviceToken", account.previousToken),
@@ -404,7 +407,7 @@ internal class MfaEngine(
             Triple(discoveryRevision ?: ++refreshSequence, trusted, current.token)
         }
         val route = pinned ?: expected
-        val target = endpoint ?: MfaEndpointPolicy.notification(route.endpoint)
+        val target = endpoint ?: MfaEndpointPolicy.storedCallback(route.endpoint)
         var id = guid
         try {
             val response = client.phoneApp("PhoneAppAuthentication", target,
@@ -570,7 +573,7 @@ internal class MfaEngine(
         )
         val response = client.phoneApp(
             if (approve) "PhoneAppPinValidation" else "PhoneAppAuthenticationResult",
-            MfaEndpointPolicy.notification(route.endpoint), fields, route.headers())
+            MfaEndpointPolicy.storedCallback(route.endpoint), fields, route.headers())
         if (approve) {
             val result = response.value("validationResult")
             // AuthNotInProgress is specific to number matching, not denial.

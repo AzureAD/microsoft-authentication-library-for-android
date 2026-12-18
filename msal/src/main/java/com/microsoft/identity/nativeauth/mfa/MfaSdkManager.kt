@@ -57,8 +57,13 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * Supplying the old token does not resolve an uncertain update.
      * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
-     * Registrations saved without a customer application ID are not rotated; re-enroll them with
-     * [MfaRegistrationParameters.customerAppId] so this call can succeed.
+     *
+     * If [MfaSdkException.isReenrollmentRequired] is true, the new push token is already stored.
+     * For each ID in [MfaSdkException.registrationIdsRequiringReenrollment], use [registerAuthMethod]
+     * with fresh activation material and the enrollment's Entra client ID. If the returned ID
+     * differs, use [deleteAuthMethod] to remove the old method after confirming the replacement.
+     * Otherwise the obsolete method still blocks rotation. A reused ID needs no deletion.
+     * After recovery, call [updatePushRegistration] again with the current token.
      *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.

@@ -137,6 +137,7 @@ class MfaPublicApiTest {
         val cases = listOf(
             MfaErrorType.PUSH_TOKEN_MISSING to MfaSdkException::isPushTokenMissing,
             MfaErrorType.REGISTRATION_NOT_FOUND to MfaSdkException::isRegistrationNotFound,
+            MfaErrorType.REENROLLMENT_REQUIRED to MfaSdkException::isReenrollmentRequired,
             MfaErrorType.INVALID_CHALLENGE to MfaSdkException::isInvalidChallenge,
             MfaErrorType.INVALID_CODE to MfaSdkException::isInvalidCode,
             MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT to MfaSdkException::isUserSignedInWithMismatchedAccount,

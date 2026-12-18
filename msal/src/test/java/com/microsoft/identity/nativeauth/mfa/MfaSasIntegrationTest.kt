@@ -249,7 +249,11 @@ class MfaSasIntegrationTest {
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(legacy)))
         val fixture = MfaTestFixture()
         val manager = fixture.manager(store)
-        assertEquals("INVALID_CONFIGURATION", error { manager.updatePushRegistration(NEW_TOKEN) }.errorMessage)
+        val failure = error { manager.updatePushRegistration(NEW_TOKEN) }
+        assertTrue(failure.isReenrollmentRequired())
+        assertFalse(failure.isGeneralError())
+        assertEquals(listOf(legacy.id), failure.registrationIdsRequiringReenrollment)
+        assertFalse(failure.toString().contains(legacy.id))
         assertTrue(fixture.requests.isEmpty())
         assertEquals(TOKEN, store.state.accounts.single().token)
         assertTrue(store.state.blockedTokenUpdates.isEmpty())
@@ -260,8 +264,9 @@ class MfaSasIntegrationTest {
         val rotation = async { runCatching { restarted.updatePushRegistration(NEW_TOKEN) } }
         fixture.await("phoneAppStartDeviceTokenChangeV2Request")
         restarted.handlePushNotification(validation(rotation = true))
-        assertEquals("INVALID_CONFIGURATION",
-            (rotation.await().exceptionOrNull() as MfaSdkException).errorMessage)
+        val partial = rotation.await().exceptionOrNull() as MfaSdkException
+        assertTrue(partial.isReenrollmentRequired())
+        assertEquals(listOf(legacy.id), partial.registrationIdsRequiringReenrollment)
         assertEquals(listOf(TOKEN, NEW_TOKEN), store.state.accounts.map { it.token })
         assertEquals(2, fixture.requests.size)
     }
@@ -1648,6 +1653,24 @@ class MfaSasIntegrationTest {
         }
         assertEquals("UNTRUSTED_ENDPOINT", error { manager.pullPendingNotifications() }.errorMessage)
         assertEquals(listOf("PhoneAppCheckForAuthentication"), operations(fixture))
+    }
+
+    @Test
+    fun `restored tap rejects legacy or missing callback paths without rewriting them`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val store = registeredStore()
+        val tap = fixture.manager(store).handlePushNotification(auth()).single().notificationData
+        val route = store.state.routes.getValue(GUID)
+        val before = fixture.requests.size
+        for (path in listOf("/mac/MobileAppCommunicator.svc", "/pad", "")) {
+            val saved = route.copy(endpoint = "https://$HOST$path?route=old")
+            store.state = store.state.copy(routes = mapOf(GUID to saved))
+            val failure = error { fixture.manager(store).handlePushNotification(tap) }
+            assertEquals("UNTRUSTED_ENDPOINT", failure.errorMessage)
+            assertTrue(failure.registrationIdsRequiringReenrollment.isEmpty())
+            assertEquals(saved, store.state.routes[GUID])
+            assertEquals(before, fixture.requests.size)
+        }
     }
 
     @Test
