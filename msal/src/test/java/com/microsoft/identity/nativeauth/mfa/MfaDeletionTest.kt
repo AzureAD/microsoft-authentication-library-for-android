@@ -313,12 +313,25 @@ class MfaDeletionTest {
     }
 
     @Test
+    fun `registration ids with dots and tildes are deleted as a single Graph path segment`() = runBlocking {
+        val fixture = MfaTestFixture()
+        val target = account("method.1~a")
+        val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(target)))
+        fixture.manager(store).deleteAuthMethod(target.id, Provider { token() })
+        assertEquals(URI("https://graph.microsoft.com/v1.0/users/${target.objectId}" +
+            "/authentication/microsoftAuthenticatorMethods/method.1~a"),
+            fixture.requests.single { it.method == HttpClient.HttpMethod.DELETE }.endpoint)
+        assertTrue(store.state.accounts.isEmpty())
+    }
+
+    @Test
     fun `unknown or unsafe registrations fail before token acquisition`() = runBlocking {
         val provider = Provider { token() }
         val fixture = MfaTestFixture()
         assertTrue(error { fixture.manager(registeredStore()).deleteAuthMethod("missing", provider) }
             .isRegistrationNotFound())
-        for (unsafe in listOf(account().copy(id = "../me"), account().copy(tenantId = "contoso.example"))) {
+        for (unsafe in listOf(account().copy(id = "../me"), account().copy(id = "."), account().copy(id = ".."),
+            account().copy(tenantId = "contoso.example"))) {
             val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(unsafe)))
             assertTrue(error { fixture.manager(store).deleteAuthMethod(unsafe.id, provider) }.isGeneralError())
         }

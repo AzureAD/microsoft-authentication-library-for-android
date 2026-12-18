@@ -30,9 +30,10 @@ internal fun requireMfa(value: Boolean, code: MfaErrorCode = MfaErrorCode.INVALI
 internal object MfaEndpointPolicy {
     // Service-specific commercial DNS zones only; never trust arbitrary *.microsoft.com.
     private val zones = setOf("mobileappcommunicator.auth.microsoft.com", "phonefactor.net")
-    // Unreserved path segments only, so identifiers cannot change the Graph resource path.
-    private val graphMethod = Regex("https://graph\\.microsoft\\.com/v1\\.0/users/[A-Za-z0-9_-]{1,128}" +
-        "/authentication/microsoftAuthenticatorMethods/[A-Za-z0-9_-]{1,128}")
+    // Unreserved path segments other than "." or "..", so identifiers cannot change the Graph resource path.
+    private const val GRAPH_SEGMENT = "(?!\\.\\.?(?:/|$))[A-Za-z0-9._~-]{1,128}"
+    private val graphMethod = Regex("https://graph\\.microsoft\\.com/v1\\.0/users/$GRAPH_SEGMENT" +
+        "/authentication/microsoftAuthenticatorMethods/$GRAPH_SEGMENT")
 
     fun validate(value: String): URI = validate(value, allowQuery = false)
 
