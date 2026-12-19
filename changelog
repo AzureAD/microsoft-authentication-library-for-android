@@ -2,6 +2,10 @@ MSAL Wiki : https://github.com/AzureAD/microsoft-authentication-library-for-andr
 
 vNext
 ----------
+
+Version 0.0.98-RC1
+----------
+- [PATCH] Update common @0.0.99-RC1
 - [PATCH] Add experimental MFA registration deletion through Microsoft Graph with a host-supplied token provider, and map MSAL results to the token's tenant identity with `TokenProviderResult.from`. (AB#3843918) (#2674)
 - [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process. (AB#3843918) (#2673)
 - [PATCH] Read MFA credential policies without adding a protobuf runtime to host apps. (AB#3843918) (#2673)
