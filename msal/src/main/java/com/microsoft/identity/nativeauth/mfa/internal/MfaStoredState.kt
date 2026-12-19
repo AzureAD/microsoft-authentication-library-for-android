@@ -81,12 +81,16 @@ internal data class MfaStoredState(
         @SerializedName("routingHint") val routingHint: String = "",
         @SerializedName("countryCode") val countryCode: String = "",
         @SerializedName("tokenUpdateEndpoint") val tokenUpdateEndpoint: String? = null,
+        // Absent in registrations saved before V2 rotation required it; such registrations cannot rotate.
+        @SerializedName("customerAppId") val customerAppId: String? = null,
+        // Sign-in can change the current route before the first V2 Start.
+        @SerializedName("firstRotationScope") val firstRotationScope: String? = null,
         @Transient val enrollmentRevision: Long = 0
     ) {
         override fun toString(): String = "MfaStoredState.Account(<redacted>)"
         fun display() = MfaRegistrationResult(id, name, username)
-        fun headers() = mapOf("x-ms-client-tenant-id" to tenantId,
-            "x-ms-client-replication-scope" to replicationScope, "x-ms-routing-hint" to routingHint,
+        fun headers(scope: String = replicationScope) = mapOf("x-ms-client-tenant-id" to tenantId,
+            "x-ms-client-replication-scope" to scope, "x-ms-routing-hint" to routingHint,
             "x-ms-client-tenant-country-code" to countryCode)
         fun hasValidHeaders() = headers().values.all { MfaServiceClient.isValidHeaderValue(it) }
     }
@@ -106,7 +110,9 @@ internal data class MfaStoredState(
         accounts.forEach {
             requireMfa(listOf(it.id, it.name, it.username, it.secret, it.tenantId, it.objectId,
                 it.endpoint, it.token, it.dosPreventer).all { v -> v.isNotBlank() } &&
-                it.token.length <= 4096 && it.previousToken.length <= 4096 && it.hasValidHeaders(),
+                it.token.length <= 4096 && it.previousToken.length <= 4096 && it.hasValidHeaders() &&
+                it.customerAppId?.let(MfaGuid::isValid) != false &&
+                it.firstRotationScope?.let { scope -> MfaServiceClient.isValidHeaderValue(scope) } != false,
                 MfaErrorCode.STORAGE_FAILURE)
             MfaEndpointPolicy.service(it.endpoint)
             it.tokenUpdateEndpoint?.let { endpoint ->

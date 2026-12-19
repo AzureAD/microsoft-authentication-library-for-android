@@ -78,7 +78,9 @@ internal class MfaEngine(
                     val state = load()
                     val account = state.accounts.single { it.id == id }
                     if (account.token == token || id in state.blockedTokenUpdates) return@reserve null
-                    val endpoint = MfaEndpointPolicy.service(account.endpoint)
+                    // Registrations saved before customerAppId was persisted cannot prove their enrollment app.
+                    if (account.customerAppId == null) return@reserve null
+                    val endpoint = MfaEndpointPolicy.storedCallback(account.endpoint)
                     if (state.blocksDeletedUpdate(account.tenantId, endpoint.host)) return@reserve null
                     // A late validation identifies only its host and tenant, not its registration.
                     // Older guards did not record the start endpoint, which may since have changed.
@@ -92,16 +94,17 @@ internal class MfaEngine(
                         accounts = state.accounts.map {
                             if (it.id == id) it.copy(tokenUpdateEndpoint = account.endpoint) else it
                         }))
-                    Pending(token, endpoint, account, validationGuids).also { pending = it }
+                    Pending(token, endpoint, account.tenantId, account, validationGuids).also { pending = it }
                 } ?: continue
                 val account = checkNotNull(operation.account)
                 try {
                     val response = client.phoneApp("phoneAppStartDeviceTokenChangeV2Request",
                         operation.endpoint, listOf(
+                            MfaXml("customerAppId", checkNotNull(account.customerAppId)),
                             MfaXml("newDeviceToken", token), MfaXml("version", client.appVersion),
                             MfaXml("osVersion", client.osVersion), MfaXml("appPackageName", client.appName),
                             MfaXml("notificationType", "FCM")
-                        ), account.headers())
+                        ), account.headers(account.firstRotationScope ?: account.replicationScope))
                     numericSuccess(response.value("deviceTokenChangeResult"), "1")
                     withContext(NonCancellable) {
                         mutex.withLock {
@@ -116,8 +119,13 @@ internal class MfaEngine(
             }
             mutex.withLock {
                 val state = load()
-                requireMfa(state.blockedTokenUpdates.isEmpty() && state.accounts.all { it.token == token },
+                val stale = state.accounts.filter { it.token != token }
+                requireMfa(state.blockedTokenUpdates.isEmpty() && stale.all { it.customerAppId == null },
                     MfaErrorCode.OUTCOME_UNKNOWN)
+                if (stale.isNotEmpty()) {
+                    throw MfaProtocolException(MfaErrorCode.REENROLLMENT_REQUIRED,
+                        registrationIdsRequiringReenrollment = stale.map { it.id })
+                }
             }
         } finally {
             withContext(NonCancellable) { mutex.withLock { updating = false } }
@@ -134,7 +142,7 @@ internal class MfaEngine(
             requireMfa(activation.digest !in state.enrollments && activation.legacyDigest !in state.enrollments,
                 MfaErrorCode.OUTCOME_UNKNOWN)
             commit(state.copy(enrollments = state.enrollments + activation.digest))
-            Pending(token, activation.endpoint).also { pending = it }
+            Pending(token, activation.endpoint, activation.expectedAccount.tenantId).also { pending = it }
         }
         try {
             val response = client.activation("ActivateNew", activation.endpoint, listOf(
@@ -154,10 +162,17 @@ internal class MfaEngine(
             val replicationScope = info.optional("ReplicationScope").orEmpty()
             requireMfa(MfaServiceClient.isValidHeaderValue(tenant) &&
                 MfaServiceClient.isValidHeaderValue(replicationScope))
+            val expected = activation.expectedAccount
+            requireMfa(tenant.equals(expected.tenantId, true) && objectId.equals(expected.objectId, true) &&
+                username.equals(expected.username, true), MfaErrorCode.ACCOUNT_MISMATCH)
+            // EEID ActivateNew succeeds only after its own validation GUID is answered, and this activation
+            // answers at most one. Callback metadata submitted after the response is not bound to it.
+            mutex.withLock { requireMfa(pending === operation && operation.attempted, MfaErrorCode.INVALID_NOTIFICATION) }
             val validation = awaitValidation(operation)
-            // No service-defined group-key-to-activation binding is established for this client.
-            val validationUsername = validation.response.required("username")
-            requireMfa(validationUsername.equals(username, true) &&
+            // SAS returns no callback username for EEID; ActivateNew is the identity source, so only a
+            // non-blank conflicting username or tenant is rejected.
+            val validationUsername = validation.response.optional("username").orEmpty()
+            requireMfa((validationUsername.isBlank() || validationUsername.equals(username, true)) &&
                 (validation.tenantId == null || validation.tenantId.equals(tenant, true)), MfaErrorCode.INVALID_NOTIFICATION)
             val name = validation.response.required("accountName")
             val dos = validation.response.required("dosPreventer")
@@ -165,7 +180,8 @@ internal class MfaEngine(
                 listOf(MfaXml("confirmationCode", confirmation)))
             val account = MfaStoredState.Account(confirmed.required("phoneAppDetailId"),
                 name, username, secret, tenant, objectId, validation.endpoint.toString(), operation.token, dos,
-                groupKey = validation.response.optional("groupKey").orEmpty(), replicationScope = replicationScope)
+                groupKey = validation.response.optional("groupKey").orEmpty(), replicationScope = replicationScope,
+                customerAppId = activation.customerAppId, firstRotationScope = replicationScope.takeIf { it.isNotBlank() })
             withContext(NonCancellable) {
                 mutex.withLock {
                     requireMfa(pending === operation)
@@ -251,9 +267,11 @@ internal class MfaEngine(
             requireMfa(if (suppliedScenario != null) suppliedScenario == scenario
                 else p.account != null || !state.blocksDeletedUpdate(tenantId, endpoint.host),
                 MfaErrorCode.INVALID_NOTIFICATION)
+            if (tenantId != null || p.account != null) {
+                requireMfa(p.tenantId.equals(tenantId, ignoreCase = true), MfaErrorCode.INVALID_NOTIFICATION)
+            }
             if (p.account != null) {
-                requireMfa(p.account.tenantId.equals(tenantId, ignoreCase = true) &&
-                    payload["oathCounter"]?.toLongOrNull()?.let { it >= 0 } == true,
+                requireMfa(payload["oathCounter"]?.toLongOrNull()?.let { it >= 0 } == true,
                     MfaErrorCode.INVALID_NOTIFICATION)
                 requireMfa(p.validationGuids.add(guid), MfaErrorCode.INVALID_NOTIFICATION)
             }
@@ -267,13 +285,14 @@ internal class MfaEngine(
                     client.context(guid, operation.token, needsDos = true),
                     MfaXml("validationResult", "yes"), MfaXml("accounts")
                 )).also {
-                    it.value("username")
+                    it.optional("username")
                     it.required("accountName")
                     it.required("dosPreventer")
                 }
             } else {
                 val counter = payload.getValue("oathCounter").toLong()
                 client.phoneApp("phoneAppCompleteDeviceTokenChangeV2Request", endpoint, listOf(
+                    MfaXml("customerAppId", checkNotNull(account.customerAppId)),
                     MfaXml("newDeviceToken", operation.token), MfaXml("version", client.appVersion),
                     MfaXml("osVersion", client.osVersion), MfaXml("accounts", children = listOf(
                         MfaXml("account", children = listOf(
@@ -323,7 +342,8 @@ internal class MfaEngine(
             current.tenantId == account.tenantId &&
             current.enrollmentRevision == account.enrollmentRevision, MfaErrorCode.OUTCOME_UNKNOWN)
         commit(state.copy(accounts = state.accounts.map {
-            if (it.id == account.id) it.copy(previousToken = it.token, token = operation.token, tokenUpdateEndpoint = null) else it
+            if (it.id == account.id) it.copy(previousToken = it.token, token = operation.token,
+                tokenUpdateEndpoint = null, firstRotationScope = null) else it
         }, blockedTokenUpdates = state.blockedTokenUpdates - account.id))
     }
 
@@ -353,7 +373,7 @@ internal class MfaEngine(
             account to ++refreshSequence
         }
         val response = client.phoneApp("PhoneAppCheckForAuthentication",
-            MfaEndpointPolicy.service(account.endpoint), listOf(
+            MfaEndpointPolicy.storedCallback(account.endpoint), listOf(
                 MfaXml("dosPreventer", account.dosPreventer),
                 MfaXml("deviceToken", account.token, mapOf("notificationType" to "gcm")),
                 MfaXml("previousDeviceToken", account.previousToken),
@@ -388,7 +408,7 @@ internal class MfaEngine(
             Triple(discoveryRevision ?: ++refreshSequence, trusted, current.token)
         }
         val route = pinned ?: expected
-        val target = endpoint ?: MfaEndpointPolicy.service(route.endpoint)
+        val target = endpoint ?: MfaEndpointPolicy.storedCallback(route.endpoint)
         var id = guid
         try {
             val response = client.phoneApp("PhoneAppAuthentication", target,
@@ -437,9 +457,10 @@ internal class MfaEngine(
             required("azureObjectId").equals(expected.objectId, true) &&
             required("phoneAppDetailId") == expected.id, MfaErrorCode.UNKNOWN_ACCOUNT)
         requireMfa(info.attributes["mode"] == "standard", MfaErrorCode.UNSUPPORTED_POLICY)
+        // EEID defaults the three optional requirements to false, not the request's silent mode.
         for (flag in listOf("returnLocationData", "isSilent", "isAppLockRequired", "pinChangeRequired")) {
             val value = optional(flag)
-            if (flag == "pinChangeRequired" && value == null) continue
+            if (value == null && flag != "isSilent") continue
             requireMfa(value?.lowercase(Locale.ROOT) in setOf("no", "false", "0"),
                 MfaErrorCode.UNSUPPORTED_POLICY)
         }
@@ -472,7 +493,7 @@ internal class MfaEngine(
             val updateAccount = revision > accountRevision && (pinned == null || existing?.revision == accountRevision)
             val base = if (updateAccount) latestAccount else route
             val merged = base.copy(endpoint = target.toString(),
-                replicationScope = optional("replicationScope") ?: base.replicationScope,
+                replicationScope = optional("replicationScope")?.takeIf { it.isNotBlank() } ?: base.replicationScope,
                 routingHint = optional("routingHint") ?: base.routingHint,
                 countryCode = optional("countryCode") ?: base.countryCode,
                 dosPreventer = optional("dosPreventer")?.takeIf { it.isNotBlank() } ?: base.dosPreventer)
@@ -555,7 +576,7 @@ internal class MfaEngine(
         )
         val response = client.phoneApp(
             if (approve) "PhoneAppPinValidation" else "PhoneAppAuthenticationResult",
-            MfaEndpointPolicy.service(route.endpoint), fields, route.headers())
+            MfaEndpointPolicy.storedCallback(route.endpoint), fields, route.headers())
         if (approve) {
             val result = response.value("validationResult")
             // AuthNotInProgress is specific to number matching, not denial.
@@ -710,6 +731,7 @@ internal class MfaEngine(
     private class Pending(
         val token: String,
         val endpoint: URI,
+        val tenantId: String,
         val account: MfaStoredState.Account? = null,
         val validationGuids: MutableSet<String> = mutableSetOf(),
         var startConfirmed: Boolean = false,
