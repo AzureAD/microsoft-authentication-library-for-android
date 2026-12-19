@@ -2,6 +2,7 @@ MSAL Wiki : https://github.com/AzureAD/microsoft-authentication-library-for-andr
 
 vNext
 ----------
+- [MINOR] Kotlin callers must now opt in to experimental MFA APIs with `@OptIn(ExperimentalMfaApi::class)`. Java callers and runtime behavior are unchanged. (AB#3843918)
 - [MINOR] Experimental EEID MFA enrollment now requires the customer Entra client ID and `MfaExpectedAccount(tenantId, objectId, username)` for both QR and manual activation. Re-enroll older registrations before rotating push tokens. Use EEID endpoints and support number matching with an empty credential policy. (AB#3843918) (#2678)
 - [PATCH] Add experimental MFA registration deletion through Microsoft Graph with a host-supplied token provider, and map MSAL results to the token's tenant identity with `TokenProviderResult.from`. (AB#3843918) (#2674)
 - [PATCH] Implement experimental MFA enrollment, authentication and push-token updates in the application's default process. (AB#3843918) (#2673)
