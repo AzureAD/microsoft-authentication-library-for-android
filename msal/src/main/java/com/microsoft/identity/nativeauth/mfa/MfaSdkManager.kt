@@ -58,6 +58,13 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
      *
+     * If [MfaSdkException.isReenrollmentRequired] is true, the new push token is already stored.
+     * For each ID in [MfaSdkException.registrationIdsRequiringReenrollment], use [registerAuthMethod]
+     * with fresh activation material and the enrollment's Entra client ID. If the returned ID
+     * differs, use [deleteAuthMethod] to remove the old method after confirming the replacement.
+     * Otherwise the obsolete method still blocks rotation. A reused ID needs no deletion.
+     * After recovery, call [updatePushRegistration] again with the current token.
+     *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param deviceToken Opaque raw FCM token. Never log it.
@@ -73,7 +80,12 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * input; begins activation and processes validation pushes concurrently through
      * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
      * the notification tenant ID (if supplied), then confirm with the service and persist locally
-     * before returning display metadata. If SAS reuses the ID for the same account, replace its
+     * before returning display metadata. The validation push may omit its username; the identity
+     * returned by activation must match [MfaRegistrationParameters.expectedAccount] (otherwise
+     * [MfaSdkException.isUserSignedInWithMismatchedAccount]) and is stored, and a non-blank
+     * conflicting username still fails. Validation-push metadata is used only if that push was
+     * answered while activation was in progress.
+     * If SAS reuses the ID for the same account, replace its
      * credentials and invalidate that registration's outstanding local sessions.
      *
      * Failure or cancellation returns no registration but does not prove remote rollback. Lost

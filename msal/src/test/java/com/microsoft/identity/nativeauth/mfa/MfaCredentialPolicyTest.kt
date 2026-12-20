@@ -29,6 +29,13 @@ class MfaCredentialPolicyTest {
         assertEquals(setOf(MFA_DISABLED), reasons(policy(0x10, 1, 0x40, 2)))
     }
 
+    @Test fun absentOrEmptyPolicyAddsNoRequirementOnlyWithNumberMatching() {
+        for (value in listOf(null, "", "  ")) {
+            assertTrue(reasons(value).isEmpty())
+            assertEquals(setOf(UNKNOWN_POLICY), reasons(value, number = false))
+        }
+    }
+
     @Test fun requiredCapabilitiesAndServiceDefaultsDoNotAuthorizeApproval() {
         val fields = mapOf(0x18 to APP_CONTEXT_REQUIRED, 0x20 to LOCATION_CONTEXT_REQUIRED,
             0x30 to APP_LOCK_REQUIRED)
