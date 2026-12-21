@@ -21,15 +21,14 @@ internal enum class MfaErrorCode {
     INVALID_NOTIFICATION, INVALID_RESPONSE, UNKNOWN_ACCOUNT, REGISTRATION_NOT_FOUND, INVALID_SESSION, INVALID_NUMBER,
     UNSUPPORTED_POLICY, SERVICE_REJECTED, VALIDATION_TIMEOUT, TRANSPORT_FAILURE,
     STORAGE_FAILURE, OUTCOME_UNKNOWN, INVALID_CONFIGURATION, DEFAULT_APP_PROCESS_REQUIRED,
-    ACCOUNT_MISMATCH, INVALID_TOKEN, REENROLLMENT_REQUIRED
+    ACCOUNT_MISMATCH, INVALID_TOKEN
 }
 
 private const val TAG = "MfaOperation"
 
 internal class MfaProtocolException(
     val code: MfaErrorCode,
-    val serviceCode: String? = null,
-    val registrationIdsRequiringReenrollment: List<String> = emptyList()
+    val serviceCode: String? = null
 ) : Exception(code.name, null)
 
 /** Carries a host token-provider failure to the operation boundary, which rethrows it unchanged. */
@@ -57,7 +56,6 @@ internal suspend fun <T> mfaOperation(block: suspend () -> T): T {
                 val type = when (protocol?.code) {
                     MfaErrorCode.MISSING_PUSH_REGISTRATION -> MfaErrorType.PUSH_TOKEN_MISSING
                     MfaErrorCode.REGISTRATION_NOT_FOUND -> MfaErrorType.REGISTRATION_NOT_FOUND
-                    MfaErrorCode.REENROLLMENT_REQUIRED -> MfaErrorType.REENROLLMENT_REQUIRED
                     MfaErrorCode.INVALID_SESSION -> MfaErrorType.INVALID_CHALLENGE
                     MfaErrorCode.INVALID_NUMBER -> MfaErrorType.INVALID_CODE
                     MfaErrorCode.ACCOUNT_MISMATCH -> MfaErrorType.USER_SIGNED_IN_WITH_MISMATCHED_ACCOUNT
@@ -69,7 +67,7 @@ internal suspend fun <T> mfaOperation(block: suspend () -> T): T {
                     (protocol?.serviceCode?.let { ", serviceCode=$it" } ?: ""))
                 Result.failure(MfaSdkException.create(type,
                     protocol?.code?.name ?: "MFA operation failed.",
-                    correlation.id, protocol?.registrationIdsRequiringReenrollment.orEmpty()))
+                    correlation.id))
             }
         }
     } catch (error: CancellationException) {
