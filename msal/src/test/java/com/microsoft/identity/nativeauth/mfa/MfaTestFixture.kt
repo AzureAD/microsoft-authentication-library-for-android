@@ -43,9 +43,13 @@ internal class MfaTestFixture : MfaTransport {
     @Volatile private var validation: CompletableDeferred<String>? = null
     var graphDelete: suspend (MfaWireRequest) -> MfaWireResponse = { MfaWireResponse(204, byteArrayOf()) }
 
-    fun manager(store: MfaStore = MemoryMfaStore(), timeout: Long = 5_000): MfaSdkManager =
+    fun manager(
+        store: MfaStore = MemoryMfaStore(),
+        timeout: Long = 5_000,
+        customerAppId: String? = CUSTOMER_APP_ID
+    ): MfaSdkManager =
         MfaSdkManager.create(MfaEngine(store,
-            MfaServiceClient(this, PACKAGE, "1.0", "16", "Synthetic device"), timeout))
+            MfaServiceClient(this, PACKAGE, "1.0", "16", "Synthetic device"), timeout) { customerAppId })
 
     suspend fun await(operation: String) = withTimeout(5_000) {
         while (operations.receive() != operation) { /* Skip earlier completed calls. */ }
@@ -206,9 +210,7 @@ internal class MfaTestFixture : MfaTransport {
             id, "Example account", "user@example.invalid", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
             "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333",
             "https://$HOST$CALLBACK_PATH", TOKEN, "synthetic-dos", customerAppId = CUSTOMER_APP_ID)
-        fun expected() = account().let { MfaExpectedAccount(it.tenantId, it.objectId, it.username) }
-        fun registration() = MfaRegistrationParameters.Activation("synthetic-code", "https://$HOST$ACTIVATION_PATH",
-            CUSTOMER_APP_ID, expected())
+        fun registration() = MfaRegistrationParameters.Activation("synthetic-code", "https://$HOST$ACTIVATION_PATH")
         fun validation(rotation: Boolean = false) = mapOf(
             "type" to "validate", "guid" to GUID, "url" to HOST,
             "validationScenario" to if (rotation) "DeviceTokenChangeV2" else "QrRegistration",

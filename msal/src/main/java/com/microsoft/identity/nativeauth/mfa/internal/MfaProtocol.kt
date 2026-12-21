@@ -5,7 +5,6 @@
 
 package com.microsoft.identity.nativeauth.mfa.internal
 
-import com.microsoft.identity.nativeauth.mfa.MfaExpectedAccount
 import com.microsoft.identity.nativeauth.mfa.MfaRegistrationParameters
 import com.microsoft.identity.nativeauth.mfa.internal.MfaProtocolException as MfaSdkException
 import java.io.ByteArrayInputStream
@@ -125,9 +124,7 @@ internal object MfaGuid {
 
 internal class MfaActivation(
     val code: String,
-    val endpoint: URI,
-    val customerAppId: String,
-    val expectedAccount: MfaExpectedAccount
+    val endpoint: URI
 ) {
     val legacyDigest: String get() = MfaProof.digest("$code\u0000$endpoint")
     val digest: String get() {
@@ -143,17 +140,10 @@ internal object MfaActivationParser {
             is MfaRegistrationParameters.Activation -> input.code to input.url
             is MfaRegistrationParameters.QrCode -> qr(input.text)
         }
-        val customerAppId = MfaGuid.canonical(input.customerAppId)
-        val expected = input.expectedAccount
-        val expectedUsername = expected.username.trim()
-        requireMfa(expectedUsername.length in 1..1024 &&
-            expectedUsername.none { it.isISOControl() }, MfaErrorCode.INVALID_CONFIGURATION)
-        val identity = MfaExpectedAccount(MfaGuid.canonical(expected.tenantId),
-            MfaGuid.canonical(expected.objectId), expectedUsername)
         val code = rawCode.trim()
         requireMfa(code.isNotBlank() && code.toByteArray().size <= 1024 &&
             code.none { it.isISOControl() }, MfaErrorCode.INVALID_ACTIVATION)
-        return MfaActivation(code, MfaEndpointPolicy.activation(url.trim()), customerAppId, identity)
+        return MfaActivation(code, MfaEndpointPolicy.activation(url.trim()))
     }
 
     private fun qr(text: String): Pair<String, String> {

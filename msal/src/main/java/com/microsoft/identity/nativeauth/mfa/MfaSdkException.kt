@@ -20,15 +20,12 @@ package com.microsoft.identity.nativeauth.mfa
  * the inherited [message]. Do not parse it for control flow.
  * @property correlationId SDK-generated operation correlation ID, including for local failures.
  * Not a server-generated error field or an authentication-session GUID.
- * @property registrationIdsRequiringReenrollment Local registration IDs that need re-enrollment
- * for token rotation. Empty for other failures. Never log these identifiers.
  */
 @ExperimentalMfaApi
 class MfaSdkException private constructor(
     private val type: MfaErrorType,
     val errorMessage: String?,
-    val correlationId: String,
-    val registrationIdsRequiringReenrollment: List<String>
+    val correlationId: String
 ) : Exception(errorMessage, null) {
     /**
      * A required push token has not been supplied. Supply it through updatePushRegistration.
@@ -41,12 +38,6 @@ class MfaSdkException private constructor(
      * An empty list is successful; storage failures and in-flight context mismatches do not qualify.
      */
     fun isRegistrationNotFound(): Boolean = type == MfaErrorType.REGISTRATION_NOT_FOUND
-
-    /**
-     * Token rotation requires re-enrollment of [registrationIdsRequiringReenrollment].
-     * Follow the recovery steps in [MfaSdkManager.updatePushRegistration].
-     */
-    fun isReenrollmentRequired(): Boolean = type == MfaErrorType.REENROLLMENT_REQUIRED
 
     /**
      * An authoritative outcome establishes that the session is unusable. Discard it.
@@ -62,7 +53,7 @@ class MfaSdkException private constructor(
     fun isInvalidCode(): Boolean = type == MfaErrorType.INVALID_CODE
 
     /**
-     * The activation identity or a successful token-provider result belongs to a different account.
+     * The SDK detected that a successful token-provider result belongs to a different account.
      * Ask the user to sign in with the account for the requested registration. Provider failures
      * and internal account-association failures do not qualify.
      */
@@ -82,17 +73,14 @@ class MfaSdkException private constructor(
         internal fun create(
             type: MfaErrorType,
             errorMessage: String?,
-            correlationId: String,
-            registrationIdsRequiringReenrollment: List<String> = emptyList()
-        ): MfaSdkException = MfaSdkException(type, errorMessage, correlationId,
-            java.util.Collections.unmodifiableList(registrationIdsRequiringReenrollment.toList()))
+            correlationId: String
+        ): MfaSdkException = MfaSdkException(type, errorMessage, correlationId)
     }
 }
 
 internal enum class MfaErrorType {
     PUSH_TOKEN_MISSING,
     REGISTRATION_NOT_FOUND,
-    REENROLLMENT_REQUIRED,
     INVALID_CHALLENGE,
     INVALID_CODE,
     GENERAL_ERROR,

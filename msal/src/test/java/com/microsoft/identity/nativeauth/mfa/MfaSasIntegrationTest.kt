@@ -13,7 +13,6 @@ import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.NEW_TOKEN
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.GUID
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.account
-import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.expected
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.registration
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.validation
 import com.microsoft.identity.nativeauth.mfa.MfaTestFixture.Companion.auth
@@ -248,94 +247,36 @@ class MfaSasIntegrationTest {
         val legacy = account("legacy").copy(dosPreventer = "legacy", customerAppId = null)
         val store = MemoryMfaStore(MfaStoredState(token = TOKEN, accounts = listOf(legacy)))
         val fixture = MfaTestFixture()
-        val manager = fixture.manager(store)
+        val manager = fixture.manager(store, customerAppId = null)
         val failure = error { manager.updatePushRegistration(NEW_TOKEN) }
-        assertTrue(failure.isReenrollmentRequired())
-        assertFalse(failure.isGeneralError())
-        assertEquals(listOf(legacy.id), failure.registrationIdsRequiringReenrollment)
-        assertFalse(failure.toString().contains(legacy.id))
+        assertTrue(failure.isGeneralError())
+        assertEquals("INVALID_CONFIGURATION", failure.errorMessage)
         assertTrue(fixture.requests.isEmpty())
         assertEquals(TOKEN, store.state.accounts.single().token)
         assertTrue(store.state.blockedTokenUpdates.isEmpty())
         assertNull(store.state.accounts.single().tokenUpdateEndpoint)
-        // Other registrations still rotate, but the call cannot report success for the legacy one.
+        // Other registrations still rotate, but the call cannot report success for the unconfigured one.
         store.state = store.state.copy(accounts = listOf(legacy, account()))
-        val restarted = fixture.manager(store)
+        val restarted = fixture.manager(store, customerAppId = null)
         val rotation = async { runCatching { restarted.updatePushRegistration(NEW_TOKEN) } }
         fixture.await("phoneAppStartDeviceTokenChangeV2Request")
         restarted.handlePushNotification(validation(rotation = true))
         val partial = rotation.await().exceptionOrNull() as MfaSdkException
-        assertTrue(partial.isReenrollmentRequired())
-        assertEquals(listOf(legacy.id), partial.registrationIdsRequiringReenrollment)
+        assertTrue(partial.isGeneralError())
+        assertEquals("INVALID_CONFIGURATION", partial.errorMessage)
         assertEquals(listOf(TOKEN, NEW_TOKEN), store.state.accounts.map { it.token })
         assertEquals(2, fixture.requests.size)
     }
 
     @Test
-    fun `invalid customer app ID fails before activation and is normalized when valid`() = runBlocking {
-        val fixture = MfaTestFixture()
-        val manager = fixture.manager()
-        manager.updatePushRegistration(TOKEN)
-        val url = "https://$HOST$ACTIVATION_PATH"
+    fun `customer app ID GUID validation rejects malformed values and normalizes valid ones`() {
         for (id in listOf("", " ", "not-a-guid", "00000000-0000-0000-0000-000000000000",
             "{$CUSTOMER_APP_ID}", CUSTOMER_APP_ID.replace("-", ""))) {
-            assertEquals(id, "INVALID_CONFIGURATION", error {
-                manager.registerAuthMethod(MfaRegistrationParameters.Activation("code", url, id, expected()))
-            }.errorMessage)
+            assertEquals(id, "INVALID_CONFIGURATION", runCatching { MfaGuid.canonical(id) }
+                .exceptionOrNull()?.let { (it as MfaProtocolException).code.name })
         }
-        assertTrue(fixture.requests.isEmpty())
-        assertEquals("abcdef01-2345-4678-89ab-cdef01234567", MfaActivationParser.parse(
-            MfaRegistrationParameters.Activation("code", url, " ABCDEF01-2345-4678-89AB-CDEF01234567 ", expected())).customerAppId)
-    }
-
-    @Test
-    fun `enrollment for a different signed-in account fails before confirmation`() = runBlocking {
-        val a = account()
-        val other = "55555555-5555-4555-8555-555555555555"
-        for (expected in listOf(MfaExpectedAccount(other, a.objectId, a.username),
-            MfaExpectedAccount(a.tenantId, other, a.username),
-            MfaExpectedAccount(a.tenantId, a.objectId, "other@example.invalid"))) {
-            val fixture = MfaTestFixture()
-            val store = MemoryMfaStore(MfaStoredState(token = TOKEN))
-            val manager = fixture.manager(store)
-            fixture.intercept = { op, _ ->
-                if (op == "ActivateNew") manager.handlePushNotification(validation() - "tenantId")
-                null
-            }
-            val failure = error { manager.registerAuthMethod(MfaRegistrationParameters.Activation(
-                "synthetic-code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)) }
-            assertTrue(failure.isUserSignedInWithMismatchedAccount())
-            assertFalse("ConfirmActivation" in operations(fixture))
-            assertTrue(store.state.accounts.isEmpty())
-        }
-    }
-
-    @Test
-    fun `expected account matches case-insensitively`() = runBlocking {
-        val a = account()
-        val expected = MfaExpectedAccount(a.tenantId.uppercase(), a.objectId.uppercase(), a.username.uppercase())
-        val fixture = MfaTestFixture()
-        val manager = fixture.manager(MemoryMfaStore(MfaStoredState(token = TOKEN)))
-        fixture.intercept = { op, _ ->
-            if (op == "ActivateNew") manager.handlePushNotification(validation())
-            null
-        }
-        assertEquals(a.id, manager.registerAuthMethod(MfaRegistrationParameters.Activation(
-            "synthetic-code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)).registrationId)
-    }
-
-    @Test
-    fun `malformed expected account fails before activation`() = runBlocking {
-        val a = account()
-        val fixture = MfaTestFixture()
-        val manager = fixture.manager()
-        manager.updatePushRegistration(TOKEN)
-        for (expected in listOf(MfaExpectedAccount("tenant", a.objectId, a.username), MfaExpectedAccount(a.tenantId, "", a.username),
-            MfaExpectedAccount(a.tenantId, a.objectId, " "))) {
-            assertEquals("INVALID_CONFIGURATION", error { manager.registerAuthMethod(MfaRegistrationParameters.Activation(
-                "code", "https://$HOST$ACTIVATION_PATH", CUSTOMER_APP_ID, expected)) }.errorMessage)
-        }
-        assertTrue(fixture.requests.isEmpty())
+        assertEquals("abcdef01-2345-4678-89ab-cdef01234567",
+            MfaGuid.canonical(" ABCDEF01-2345-4678-89AB-CDEF01234567 "))
     }
 
     @Test
@@ -361,7 +302,7 @@ class MfaSasIntegrationTest {
 
     @Test
     fun `authority aliases give the same enrollment guard`() {
-        fun digest(url: String) = MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url, CUSTOMER_APP_ID, expected())).digest
+        fun digest(url: String) = MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url)).digest
         assertEquals(digest("https://$HOST$ACTIVATION_PATH"), digest("https://${HOST.uppercase()}:443$ACTIVATION_PATH"))
     }
 
@@ -561,19 +502,18 @@ class MfaSasIntegrationTest {
     }
 
     @Test
-    fun `wrong tenant cannot consume the validation attempt before the correct push`() = runBlocking {
+    fun `wrong validation tenant cannot confirm registration`() = runBlocking {
         val fixture = MfaTestFixture()
         val manager = fixture.manager()
         manager.updatePushRegistration(TOKEN)
-        val enrollment = async { manager.registerAuthMethod(registration()) }
+        val enrollment = async { runCatching { manager.registerAuthMethod(registration()) } }
         fixture.await("ActivateNew")
-        val wrong = validation() + mapOf("tenantId" to "44444444-4444-4444-8444-444444444445", "guid" to OTHER_GUID)
-        assertEquals("INVALID_NOTIFICATION", error { manager.handlePushNotification(wrong) }.errorMessage)
-        assertEquals(listOf("ActivateNew"), operations(fixture))
+        val wrong = validation() + mapOf("tenantId" to "44444444-4444-4444-8444-444444444445")
+        manager.handlePushNotification(wrong)
+        val failure = withTimeout(5_000) { enrollment.await() }.exceptionOrNull() as MfaSdkException
+        assertEquals("INVALID_NOTIFICATION", failure.errorMessage)
+        assertFalse(operations(fixture).contains("ConfirmActivation"))
         assertTrue(manager.registeredAuthMethods().isEmpty())
-        manager.handlePushNotification(validation())
-        assertEquals(account().display(), enrollment.await())
-        assertEquals(listOf("ActivateNew", "PhoneAppValidateDeviceToken", "ConfirmActivation"), operations(fixture))
     }
 
     @Test
@@ -1612,7 +1552,7 @@ class MfaSasIntegrationTest {
     @Test
     fun `routing preserves query and rejects non-allowlisted or ambiguous URLs`() {
         val url = "https://$HOST$ACTIVATION_PATH?route=synthetic&test=false"
-        assertEquals(url, MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url, CUSTOMER_APP_ID, expected())).endpoint.toString())
+        assertEquals(url, MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url)).endpoint.toString())
         assertEquals("https://$HOST$CALLBACK_PATH?route=synthetic",
             MfaEndpointPolicy.notification("$HOST$CALLBACK_PATH?route=synthetic").toString())
         assertEquals("https://$HOST$CALLBACK_PATH?route=synthetic",
@@ -1667,7 +1607,6 @@ class MfaSasIntegrationTest {
             store.state = store.state.copy(routes = mapOf(GUID to saved))
             val failure = error { fixture.manager(store).handlePushNotification(tap) }
             assertEquals("UNTRUSTED_ENDPOINT", failure.errorMessage)
-            assertTrue(failure.registrationIdsRequiringReenrollment.isEmpty())
             assertEquals(saved, store.state.routes[GUID])
             assertEquals(before, fixture.requests.size)
         }
@@ -1687,7 +1626,7 @@ class MfaSasIntegrationTest {
 
     @Test
     fun `activation accepts only the EEID activatev2 route`() {
-        fun parse(url: String) = MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url, CUSTOMER_APP_ID, expected()))
+        fun parse(url: String) = MfaActivationParser.parse(MfaRegistrationParameters.Activation("code", url))
         assertEquals("https://$HOST$ACTIVATION_PATH?su=1",
             parse("https://$HOST/eeid/activatev2/123456789/SASPUBTEST?su=1").endpoint.toString())
         for (path in listOf("", "/PfPaWs.asmx", "/service/PfPaWs.asmx", "/activatev2/1/T/PfPaWs.asmx",

@@ -58,13 +58,6 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
      * A validation handler already in flight can persist a confirmed update after its
      * initiating caller has stopped waiting.
      *
-     * If [MfaSdkException.isReenrollmentRequired] is true, the new push token is already stored.
-     * For each ID in [MfaSdkException.registrationIdsRequiringReenrollment], use [registerAuthMethod]
-     * with fresh activation material and the enrollment's Entra client ID. If the returned ID
-     * differs, use [deleteAuthMethod] to remove the old method after confirming the replacement.
-     * Otherwise the obsolete method still blocks rotation. A reused ID needs no deletion.
-     * After recovery, call [updatePushRegistration] again with the current token.
-     *
      * Warning: This API is experimental. It may be changed in the future without notice.
      * Do not use in production applications.
      * @param deviceToken Opaque raw FCM token. Never log it.
@@ -74,17 +67,16 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
         mfaOperation { engine.updatePushRegistration(deviceToken) }
 
     /**
-     * Registers an account from decoded QR text or manual activation details.
+     * Registers an account from decoded QR text or manual activation details without requiring
+     * prior user sign-in.
      *
      * First await [updatePushRegistration]. Validates and normalizes the activation
      * input; begins activation and processes validation pushes concurrently through
-     * [handlePushNotification]. Keep pending enrollment in memory, validate the expected account and
-     * the notification tenant ID (if supplied), then confirm with the service and persist locally
-     * before returning display metadata. The validation push may omit its username; the identity
-     * returned by activation must match [MfaRegistrationParameters.expectedAccount] (otherwise
-     * [MfaSdkException.isUserSignedInWithMismatchedAccount]) and is stored, and a non-blank
-     * conflicting username still fails. Validation-push metadata is used only if that push was
-     * answered while activation was in progress.
+     * [handlePushNotification]. Keep pending enrollment in memory, validate the notification
+     * tenant ID (if supplied) against the identity returned by activation, then confirm with the
+     * service and persist locally before returning display metadata. The validation push may omit
+     * its username; a non-blank conflicting username still fails. Validation-push metadata is used
+     * only if that push was answered while activation was in progress.
      * If SAS reuses the ID for the same account, replace its
      * credentials and invalidate that registration's outstanding local sessions.
      *
@@ -297,7 +289,9 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
 
     /** Factory for the hosting application's manager. */
     companion object {
+        private const val META_CLIENT_ID = "com.microsoft.identity.nativeauth.mfa.CLIENT_ID"
         private val instances = HashMap<String, MfaSdkManager>()
+        private val clientIds = HashMap<String, MutableSet<String>>()
 
         /**
          * Returns the process-wide manager for the hosting application. Only the application context
@@ -309,19 +303,56 @@ class MfaSdkManager private constructor(engineProvider: () -> MfaEngine) {
          * @param context Any host app context, including an Activity or Service.
          */
         @JvmStatic
-        fun getInstance(context: Context): MfaSdkManager {
+        fun getInstance(context: Context): MfaSdkManager = createInstance(context, clientId = null)
+
+        /**
+         * Returns the process-wide manager configured with the onboarded customer Microsoft Entra
+         * application (client) ID used for EEID V2 push-token rotation. Calling [getInstance] with
+         * and without [clientId] across UI and push-service components returns the same manager.
+         *
+         * Warning: This API is experimental. It may be changed in the future without notice.
+         * Do not use in production applications.
+         * @param context Any host app context, including an Activity or Service.
+         * @param clientId Onboarded customer Entra application (client) ID GUID.
+         */
+        @JvmStatic
+        fun getInstance(context: Context, clientId: String): MfaSdkManager =
+            createInstance(context, clientId = clientId)
+
+        private fun createInstance(context: Context, clientId: String?): MfaSdkManager {
             val app = context.applicationContext
+            val packageName = app.packageName
             return synchronized(instances) {
-                instances.getOrPut(app.packageName) {
+                if (clientId != null) {
+                    clientIds.getOrPut(packageName) { LinkedHashSet() }.add(clientId.trim())
+                }
+                instances.getOrPut(packageName) {
                     MfaSdkManager {
                         requireDefaultAppProcess(app)
                         @Suppress("DEPRECATION")
-                        val info = app.packageManager.getPackageInfo(app.packageName, 0)
+                        val info = app.packageManager.getPackageInfo(
+                            packageName, android.content.pm.PackageManager.GET_META_DATA
+                        )
                         @Suppress("DEPRECATION")
                         val version = MfaServiceClient.resolveAppVersion(info.versionName, info.versionCode)
-                        MfaEngine(EncryptedMfaStore(app, "msal-mfa-v1.bin"),
-                            MfaServiceClient(UrlConnectionMfaTransport(), app.packageName, version,
-                                Build.VERSION.RELEASE, Build.MODEL))
+                        val metaClientId = info.applicationInfo?.metaData?.getString(META_CLIENT_ID)
+                        MfaEngine(
+                            EncryptedMfaStore(app, "msal-mfa-v1.bin"),
+                            MfaServiceClient(UrlConnectionMfaTransport(), packageName, version,
+                                Build.VERSION.RELEASE, Build.MODEL),
+                            customerAppIdProvider = {
+                                val supplied = synchronized(instances) {
+                                    clientIds[packageName]?.toList().orEmpty()
+                                }
+                                val candidates = if (supplied.isNotEmpty()) supplied
+                                else listOfNotNull(metaClientId)
+                                val canonical = candidates
+                                    .map(com.microsoft.identity.nativeauth.mfa.internal.MfaGuid::canonical)
+                                    .distinct()
+                                requireMfa(canonical.size <= 1, MfaErrorCode.INVALID_CONFIGURATION)
+                                canonical.singleOrNull()
+                            }
+                        )
                     }
                 }
             }
