@@ -34,11 +34,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 
 /**
  * End-to-end coverage for Native Auth V2 sign-up with an email one-time code.
  */
+@Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
 class SignUpV2EmailOTPTest : SignUpV2EmailAbstractTest() {
 
     private lateinit var application: INativeAuthPublicClientApplication

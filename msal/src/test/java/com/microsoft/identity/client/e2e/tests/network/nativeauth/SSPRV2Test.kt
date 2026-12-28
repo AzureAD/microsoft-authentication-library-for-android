@@ -39,6 +39,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 import java.util.UUID
 
@@ -59,6 +60,7 @@ class SSPRV2Test : NativeAuthPublicClientApplicationAbstractTest() {
         )
     }
 
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun resetPasswordAndExplicitSignInSucceeds() {
         retryOperation(maxRetries = 1) {
@@ -71,6 +73,7 @@ class SSPRV2Test : NativeAuthPublicClientApplicationAbstractTest() {
         }
     }
 
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun invalidThenValidCodeCompletesReset() {
         retryOperation(maxRetries = 1) {
@@ -86,6 +89,7 @@ class SSPRV2Test : NativeAuthPublicClientApplicationAbstractTest() {
         }
     }
 
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun newPasswordComplexityIsEnforced() {
         retryOperation(maxRetries = 1) {
@@ -104,6 +108,7 @@ class SSPRV2Test : NativeAuthPublicClientApplicationAbstractTest() {
         }
     }
 
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun resendCodeReachesNewPasswordRequired() {
         retryOperation(maxRetries = 1) {

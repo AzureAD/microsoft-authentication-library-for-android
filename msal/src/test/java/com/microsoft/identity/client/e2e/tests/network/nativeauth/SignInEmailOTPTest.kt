@@ -53,6 +53,7 @@ class SignInEmailOTPTest : NativeAuthPublicClientApplicationAbstractTest() {
      * Use valid email and OTP to get token and sign in.
      * (hero scenario 6, use case 2.2.1)
      */
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun testSuccess() {
         config = getConfig(defaultConfigType)
@@ -136,6 +137,7 @@ class SignInEmailOTPTest : NativeAuthPublicClientApplicationAbstractTest() {
      * Resend email OTP.
      * (use case 2.2.5)
      */
+    @Ignore("Temporarily disabled: Mail.tm temp email provider returns no domains. Re-enable after provider investigation.")
     @Test
     fun testResendCode() {
         config = getConfig(defaultConfigType)
