@@ -64,6 +64,7 @@ public abstract class AcquireTokenB2CTest extends AcquireTokenNetworkTest {
 
     }
 
+    @Ignore("B2C custom-domain token requests return HTTP 400; re-enable after the tenant issue is resolved.")
     public static class B2CLocalUserCustomDomain extends AcquireTokenB2CTest {
 
         @Override
